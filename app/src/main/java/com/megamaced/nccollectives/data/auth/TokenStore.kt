@@ -16,6 +16,7 @@ data class StoredCredentials(
     val host: String,
     val loginName: String,
     val appPassword: String,
+    val userId: String? = null,
 )
 
 /**
@@ -46,6 +47,7 @@ private data class PersistedAccount(
     val host: String,
     val loginName: String,
     val appPassword: String,
+    val userId: String? = null,
 )
 
 /**
@@ -179,13 +181,37 @@ class TokenStore
         /** Credentials for the active account, or null when signed out. */
         fun getCredentials(): StoredCredentials? =
             read().active?.let {
-                StoredCredentials(host = it.host, loginName = it.loginName, appPassword = it.appPassword)
+                StoredCredentials(host = it.host, loginName = it.loginName, appPassword = it.appPassword, userId = it.userId)
             }
 
         /** Every account on the device, oldest first, without their passwords. */
         fun accounts(): List<AccountSummary> = read().accounts.map { AccountSummary(id = it.id, host = it.host, loginName = it.loginName) }
 
         fun activeAccountId(): String? = read().active?.id
+
+        /**
+     * Store the server's canonical user ID against the account that made
+     * the lookup. The account ID prevents a late response from changing
+     * another account's identity.
+     */
+    fun setUserId(accountId: String, userId: String): Boolean =
+        synchronized(storeLock) {
+            val current = readLocked()
+            val account = current.accounts.firstOrNull { it.id == accountId }
+                ?: return@synchronized false
+
+            if (account.userId == userId) return@synchronized true
+
+            writeLocked(
+                current.copy(
+                    accounts = current.accounts.map {
+                        if (it.id == accountId) it.copy(userId = userId) else it
+                    },
+                ),
+            )
+            true
+        }
+
 
         /**
          * Add an account, or refresh the app password of one already stored,
@@ -202,12 +228,23 @@ class TokenStore
             appPassword: String,
         ): String {
             val id = accountIdOf(host, loginName)
-            val entry = PersistedAccount(id = id, host = host, loginName = loginName, appPassword = appPassword)
+
             synchronized(storeLock) {
                 val current = readLocked()
+                val existing = current.accounts.firstOrNull { it.id == id }
+
+                val entry = PersistedAccount(
+                    id = id,
+                    host = host,
+                    loginName = loginName,
+                    appPassword = appPassword,
+                    userId = existing?.userId,
+                )
+
                 val accounts = current.accounts.filterNot { it.id == id } + entry
                 writeLocked(AccountStore(accounts = accounts, activeId = id))
             }
+
             return id
         }
 
