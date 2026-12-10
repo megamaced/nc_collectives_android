@@ -4,6 +4,7 @@ import com.megamaced.nccollectives.data.ServerStringValidation
 import com.megamaced.nccollectives.data.auth.AccountBoundCallFactory
 import com.megamaced.nccollectives.data.auth.AccountChangedException
 import com.megamaced.nccollectives.data.auth.TokenStore
+import com.megamaced.nccollectives.data.auth.CurrentUser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -21,6 +22,7 @@ import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resumeWithException
+
 
 /**
  * A page body along with the WebDAV ETag the server returned for it, and its
@@ -52,7 +54,7 @@ sealed interface ConditionalBody {
  * Fetches and saves a page's markdown body over WebDAV. The Collectives REST
  * API only returns metadata — the markdown itself lives as a plain file in
  * the user's Files area under `{collectivePath}/{filePath}/{fileName}` and
- * is accessed via `GET`/`PUT` on `/remote.php/dav/files/{loginName}/...`.
+ * is accessed via `GET`/`PUT` on `/remote.php/dav/files/{userId}/...`.
  *
  * Uses the shared authenticated client, through [AccountBoundCallFactory],
  * so the [AuthInterceptor] attaches Basic auth; [HostInterceptor] rewrites
@@ -64,6 +66,7 @@ class PageBodyService
     constructor(
         private val callFactory: AccountBoundCallFactory,
         private val tokenStore: TokenStore,
+    private val currentUser: CurrentUser,
     ) {
         /**
          * The page's body and the version it is.
@@ -80,7 +83,8 @@ class PageBodyService
             fileName: String,
             uncompressed: Boolean = false,
         ): ApiResult<PageBody> {
-            val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
+        currentUser.refreshIfUnknown()
+        val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val builder = Request
                 .Builder()
                 .url(url)
@@ -114,6 +118,7 @@ class PageBodyService
             fileName: String,
             knownEtag: String,
         ): ApiResult<ConditionalBody> {
+        currentUser.refreshIfUnknown()
             val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val request = Request
                 .Builder()
@@ -148,6 +153,7 @@ class PageBodyService
             body: String,
             baseEtag: String?,
         ): ApiResult<String?> {
+        currentUser.refreshIfUnknown()
             val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val builder = Request
                 .Builder()
@@ -169,6 +175,7 @@ class PageBodyService
             filePath: String,
             directoryName: String,
         ): ApiResult<Unit> {
+        currentUser.refreshIfUnknown()
             val url = buildWebDavUrl(collectivePath, filePath, directoryName, asCollection = true)
                 ?: return unbuildableUrl()
             val request = Request
@@ -203,6 +210,7 @@ class PageBodyService
             fileName: String,
             body: RequestBody,
         ): ApiResult<String?> {
+        currentUser.refreshIfUnknown()
             val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val request = Request
                 .Builder()
@@ -237,6 +245,7 @@ class PageBodyService
             fileName: String,
             ifMatch: String? = null,
         ): ApiResult<Unit> {
+        currentUser.refreshIfUnknown()
             val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val builder = Request
                 .Builder()
@@ -264,6 +273,7 @@ class PageBodyService
             fileName: String,
             target: java.io.File,
         ): ApiResult<String?> {
+        currentUser.refreshIfUnknown()
             val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val request = Request
                 .Builder()
@@ -301,7 +311,7 @@ class PageBodyService
         ): ApiResult<T> {
             val readResponse: (Response) -> ApiResult<T> = { response ->
                 response.use {
-                    when {
+                     when {
                         response.code in 200..299 || response.code in extraSuccessCodes -> ApiResult.Success(onSuccess(response))
                         response.code == 401 -> ApiResult.Unauthorised
                         response.code == 412 -> ApiResult.Conflict
@@ -405,7 +415,7 @@ class PageBodyService
                 .addPathSegment("remote.php")
                 .addPathSegment("dav")
                 .addPathSegment("files")
-                .addPathSegment(credentials.loginName)
+                .addPathSegment(credentials.userId ?: return null)
             // S-14′: every server-supplied segment is validated before
             // being spliced into the URL. `addPathSegment` percent-encodes
             // an embedded `/` but leaves `..` intact — without this gate a

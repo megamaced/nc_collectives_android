@@ -27,6 +27,7 @@ class CurrentUser
         private val api: UserApiService,
         private val userPreferences: UserPreferences,
         private val accountGeneration: AccountGeneration,
+    private val tokenStore: TokenStore,
     ) {
         val id: Flow<String?> = userPreferences.currentUserId
 
@@ -42,19 +43,35 @@ class CurrentUser
             accountGeneration.bound { generation -> refreshIfUnknownBound(generation) }
         }
 
-        private suspend fun refreshIfUnknownBound(generation: Long) {
-            if (userPreferences.currentUserId.first() != null) return
-            if (!accountGeneration.isCurrent(generation)) return
-            when (val result = apiCall { api.currentUser() }) {
-                is ApiResult.Success -> {
-                    userPreferences.setCurrentUserId(result.data.ocs.data.id) {
-                        accountGeneration.isCurrent(generation)
-                    }
+    private suspend fun refreshIfUnknownBound(generation: Long) {
+        val accountId = tokenStore.activeAccountId() ?: return
+
+        val cachedId = userPreferences.currentUserId.first()
+        if (cachedId != null) {
+            if (accountGeneration.isCurrent(generation)) {
+                tokenStore.setUserId(accountId, cachedId)
+            }
+            return
+        }
+
+        if (!accountGeneration.isCurrent(generation)) return
+
+        when (val result = apiCall { api.currentUser() }) {
+            is ApiResult.Success -> {
+                val userId = result.data.ocs.data.id
+
+                userPreferences.setCurrentUserId(userId) {
+                    accountGeneration.isCurrent(generation)
                 }
 
-                else -> {
-                    Timber.i("Couldn't look up the current user: %s", result)
-                }
+                // Tied to the account that initiated the lookup, not whichever
+                // account happens to be active when the response arrives.
+                tokenStore.setUserId(accountId, userId)
+            }
+
+            else -> {
+                Timber.i("Couldn't look up the current user: %s", result)
             }
         }
+    }
     }
