@@ -25,6 +25,8 @@ import com.megamaced.nccollectives.sync.SyncScheduler
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -47,8 +49,10 @@ class AttachmentRepositoryImpl
         private val database: NcCollectivesDatabase,
         private val accountGeneration: AccountGeneration,
     ) : AttachmentRepository {
+        // Combined with the user id, so remote URLs, which have none until
+        // it is known, are built once it is.
         override fun observeForPage(pageId: Long): Flow<List<Attachment>> =
-            attachmentDao.observeForPage(pageId).map { rows ->
+            combine(attachmentDao.observeForPage(pageId), bodyService.webDavUserId) { rows, _ ->
                 if (rows.isEmpty()) {
                     emptyList<Attachment>()
                 } else {
@@ -684,16 +688,34 @@ class AttachmentRepositoryImpl
             )
         }
 
-        override suspend fun attachmentsBaseUrl(pageId: Long): String? {
-            val page = pageDao.getById(pageId) ?: return null
+        // Follows both things the URL is built from: the user id, and the
+        // page's path, which arrives with the page row and moves with it.
+        override fun attachmentsBaseUrl(pageId: Long): Flow<String?> {
+            val path = pageDao
+                .observeById(pageId)
+                .map { page -> page?.let { it.collectivePath to it.filePath } }
+                .distinctUntilChanged()
+            return combine(bodyService.webDavUserId, path) { _, at ->
+                at?.let { (collectivePath, filePath) ->
+                    attachmentsBaseUrlAt(pageId, collectivePath, filePath)
+                }
+            }.distinctUntilChanged()
+        }
+
+        private fun attachmentsBaseUrlAt(
+            pageId: Long,
+            collectivePath: String,
+            filePath: String,
+        ): String? {
             val dir = attachmentsDirectoryFor(pageId)
-            // Same non-throwing contract as [urlFor]: a null base URL makes
-            // `absolutizeImageRefs` leave refs relative rather than crashing
-            // the page view.
+            // Non-throwing, as [remoteUrlFor] is. With no URL (no user id
+            // yet, or a path that fails validation) the base is null, which
+            // makes `absolutizeImageRefs` leave refs relative rather than
+            // crashing the page view; it is built again once the id is known.
             val withDummy = try {
                 bodyService.resourceUrl(
-                    collectivePath = page.collectivePath,
-                    filePath = combinePath(page.filePath, dir),
+                    collectivePath = collectivePath,
+                    filePath = combinePath(filePath, dir),
                     fileName = "_",
                 )
             } catch (_: Exception) {
@@ -709,7 +731,8 @@ class AttachmentRepositoryImpl
          *
          * Stays deliberately non-throwing: a malformed server-supplied path
          * must degrade to "no remote url" for that one attachment rather
-         * than tear down the whole observing flow.
+         * than tear down the whole observing flow. So must a user id not yet
+         * known; [observeForPage] builds the URL again once it is.
          */
         private fun remoteUrlFor(
             entity: AttachmentEntity,

@@ -414,7 +414,11 @@ class AccountSwitchRaceIntegrationTest {
                     }.build()
                 val repository = PageRepositoryImpl(
                     api = env.api,
-                    bodyService = PageBodyService(AccountBoundCallFactory(client, env.accountGeneration), env.tokenStore),
+                    bodyService = PageBodyService(
+                        AccountBoundCallFactory(client, env.accountGeneration),
+                        env.tokenStore,
+                        StoredUserIdOnly(env.tokenStore),
+                    ),
                     pageDao = env.db.pageDao(),
                     editQueueDao = env.db.editQueueDao(),
                     attachmentDao = env.db.attachmentDao(),
@@ -562,7 +566,11 @@ class AccountSwitchRaceIntegrationTest {
     private fun repositoryOver(client: okhttp3.OkHttpClient) =
         PageRepositoryImpl(
             api = env.api,
-            bodyService = PageBodyService(AccountBoundCallFactory(client, env.accountGeneration), env.tokenStore),
+            bodyService = PageBodyService(
+                AccountBoundCallFactory(client, env.accountGeneration),
+                env.tokenStore,
+                StoredUserIdOnly(env.tokenStore),
+            ),
             pageDao = env.db.pageDao(),
             editQueueDao = env.db.editQueueDao(),
             attachmentDao = env.db.attachmentDao(),

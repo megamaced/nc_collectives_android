@@ -57,7 +57,8 @@ class LostUploadOutcomeIntegrationTest {
             .protocols(listOf(Protocol.HTTP_1_1))
             .retryOnConnectionFailure(false)
             .build()
-        bodyService = PageBodyService(AccountBoundCallFactory(client, env.accountGeneration), env.tokenStore)
+        bodyService =
+            PageBodyService(AccountBoundCallFactory(client, env.accountGeneration), env.tokenStore, StoredUserIdOnly(env.tokenStore))
         repository = AttachmentRepositoryImpl(
             env.context,
             env.api,

@@ -136,6 +136,12 @@ class PageEditViewModel
             }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
         init {
+            // Its own coroutine, so loading the body never waits on it. A
+            // state flow drops an unchanged value, so the preview only
+            // re-renders when the base actually changes.
+            viewModelScope.launch {
+                attachmentRepository.attachmentsBaseUrl(pageId).collect { _imageBaseUrl.value = it }
+            }
             loadBody()
         }
 
@@ -164,7 +170,6 @@ class PageEditViewModel
                 val refreshed = if (pageExists) repository.refreshBodyIfChanged(pageId) else null
                 // A save or queued edit can change what is editable even if this GET didn't write the cache.
                 val current = if (pageExists) repository.getPage(pageId) else null
-                _imageBaseUrl.value = attachmentRepository.attachmentsBaseUrl(pageId)
                 seedDraft(current?.bodyMd, current?.takeUnless { it.bodyFromQueue }?.bodyEtag)
                 // A failed revalidation over a cached body is the offline
                 // case, and the editor still works there: the save path

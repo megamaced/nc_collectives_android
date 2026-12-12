@@ -80,9 +80,13 @@ class AuthInterceptor
 
             // Only authenticated requests count toward the 401 streak — a
             // public probe (login-poll, etc) returning 401 doesn't mean our
-            // token is dead. Each is charged to the account its request was
-            // made for (issue #58).
-            if (attach) {
+            // token is dead, and neither does a 401 on the user id lookup
+            // (see [ProfileLookup]). Its other answers count as any
+            // request's do: one that worked shows the credential does.
+            // Each is charged to the account its request was made for
+            // (issue #58).
+            val lookupRefused = response.code == 401 && request.tag(ProfileLookup::class.java) != null
+            if (attach && !lookupRefused) {
                 sessionManager.onAuthenticatedResponse(response.code, request.tag(AccountBinding::class.java)?.generation)
             }
 

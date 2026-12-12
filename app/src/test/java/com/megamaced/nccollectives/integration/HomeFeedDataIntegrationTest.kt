@@ -2,22 +2,11 @@ package com.megamaced.nccollectives.integration
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.megamaced.nccollectives.data.api.ApiResult
-import com.megamaced.nccollectives.data.auth.AccountBoundCallFactory
-import com.megamaced.nccollectives.data.auth.CurrentUser
 import com.megamaced.nccollectives.data.db.entity.BODY_TIMESTAMP_UNAVAILABLE
 import com.megamaced.nccollectives.data.db.entity.EditQueueEntity
 import com.megamaced.nccollectives.data.db.entity.PageViewEntity
 import com.megamaced.nccollectives.data.joinTags
-import com.megamaced.nccollectives.data.prefs.UserPreferences
-import com.megamaced.nccollectives.di.NetworkModule
-import io.mockk.every
-import io.mockk.spyk
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
@@ -404,80 +393,6 @@ class HomeFeedDataIntegrationTest {
 
             assertNull(env.db.pageDao().getById(41))
             assertEquals("Keep this draft", repo.getPage(99)?.draftBodyMd)
-        }
-
-    // --- Identity ------------------------------------------------------------
-
-    private fun currentUser(prefs: UserPreferences): CurrentUser {
-        val retrofit = NetworkModule.provideRetrofit(
-            AccountBoundCallFactory(env.client, env.accountGeneration),
-            NetworkModule.provideJson(),
-        )
-        return CurrentUser(NetworkModule.provideUserApi(retrofit), prefs, env.accountGeneration)
-    }
-
-    @Test
-    fun theUsersServerIdIsLookedUpAndKept() =
-        runTest {
-            val prefs = UserPreferences(env.context).also { it.clearAll() }
-            dispatcher.on("/cloud/user", OcsResponses.envelope("""{"id":"alice@example.com"}"""), method = "GET")
-
-            currentUser(prefs).refreshIfUnknown()
-
-            assertEquals("alice@example.com", prefs.currentUserId.first())
-        }
-
-    @Test
-    fun anIdArrivingAfterAnAccountChangeIsDropped() =
-        runTest {
-            val prefs = UserPreferences(env.context).also { it.clearAll() }
-            dispatcher
-                .on("/cloud/user", OcsResponses.envelope("""{"id":"alice@example.com"}"""), method = "GET")
-                .whileInFlight("/cloud/user") { env.accountGeneration.invalidate() }
-
-            currentUser(prefs).refreshIfUnknown()
-
-            assertNull(prefs.currentUserId.first())
-        }
-
-    @Test
-    fun aLookupStartedBeforeAnAccountChangeIsDropped_evenIfTheChangeLandsBeforeItsRequest() =
-        runTest {
-            val realPrefs = UserPreferences(env.context).also { it.clearAll() }
-            val readStarted = CompletableDeferred<Unit>()
-            val finishRead = CompletableDeferred<Unit>()
-            // Hold the lookup inside its first preference read.
-            val prefs = spyk(realPrefs)
-            every { prefs.currentUserId } returns flow {
-                readStarted.complete(Unit)
-                finishRead.await()
-                emitAll(realPrefs.currentUserId)
-            }
-            dispatcher.on("/cloud/user", OcsResponses.envelope("""{"id":"outgoing"}"""), method = "GET")
-
-            val lookup = async(start = CoroutineStart.UNDISPATCHED) { currentUser(prefs).refreshIfUnknown() }
-            readStarted.await()
-            // A switch, as LocalDataWiper runs it: invalidate, then clear.
-            env.accountGeneration.invalidate()
-            realPrefs.clearAccountScoped()
-            finishRead.complete(Unit)
-            lookup.await()
-
-            assertNull(realPrefs.currentUserId.first())
-        }
-
-    @Test
-    fun theUsersIdIsClearedByAnAccountSwitchAndBySignOut() =
-        runTest {
-            val prefs = UserPreferences(env.context).also { it.clearAll() }
-
-            prefs.setCurrentUserId("outgoing") { true }
-            prefs.clearAccountScoped()
-            assertNull(prefs.currentUserId.first())
-
-            prefs.setCurrentUserId("outgoing") { true }
-            prefs.clearAll()
-            assertNull(prefs.currentUserId.first())
         }
 
     private companion object {

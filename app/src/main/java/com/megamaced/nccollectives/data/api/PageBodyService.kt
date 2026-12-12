@@ -4,8 +4,10 @@ import com.megamaced.nccollectives.data.ServerStringValidation
 import com.megamaced.nccollectives.data.auth.AccountBoundCallFactory
 import com.megamaced.nccollectives.data.auth.AccountChangedException
 import com.megamaced.nccollectives.data.auth.TokenStore
+import com.megamaced.nccollectives.data.auth.UserIdResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -52,7 +54,13 @@ sealed interface ConditionalBody {
  * Fetches and saves a page's markdown body over WebDAV. The Collectives REST
  * API only returns metadata — the markdown itself lives as a plain file in
  * the user's Files area under `{collectivePath}/{filePath}/{fileName}` and
- * is accessed via `GET`/`PUT` on `/remote.php/dav/files/{loginName}/...`.
+ * is accessed via `GET`/`PUT` on `/remote.php/dav/files/{userId}/...`.
+ *
+ * `{userId}` is the account's user id on the server, which can differ from
+ * the login name the credentials carry. Every entry point asks
+ * [userIdResolver] for it first and sends nothing without it: the call
+ * comes back an [ApiResult.NetworkError], which queued work retries as it
+ * does offline.
  *
  * Uses the shared authenticated client, through [AccountBoundCallFactory],
  * so the [AuthInterceptor] attaches Basic auth; [HostInterceptor] rewrites
@@ -64,6 +72,7 @@ class PageBodyService
     constructor(
         private val callFactory: AccountBoundCallFactory,
         private val tokenStore: TokenStore,
+        private val userIdResolver: UserIdResolver,
     ) {
         /**
          * The page's body and the version it is.
@@ -80,7 +89,8 @@ class PageBodyService
             fileName: String,
             uncompressed: Boolean = false,
         ): ApiResult<PageBody> {
-            val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
+            val userId = userIdResolver.requireUserId() ?: return userIdUnknown()
+            val url = buildWebDavUrl(userId, collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val builder = Request
                 .Builder()
                 .url(url)
@@ -114,7 +124,8 @@ class PageBodyService
             fileName: String,
             knownEtag: String,
         ): ApiResult<ConditionalBody> {
-            val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
+            val userId = userIdResolver.requireUserId() ?: return userIdUnknown()
+            val url = buildWebDavUrl(userId, collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val request = Request
                 .Builder()
                 .url(url)
@@ -148,7 +159,8 @@ class PageBodyService
             body: String,
             baseEtag: String?,
         ): ApiResult<String?> {
-            val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
+            val userId = userIdResolver.requireUserId() ?: return userIdUnknown()
+            val url = buildWebDavUrl(userId, collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val builder = Request
                 .Builder()
                 .url(url)
@@ -169,7 +181,8 @@ class PageBodyService
             filePath: String,
             directoryName: String,
         ): ApiResult<Unit> {
-            val url = buildWebDavUrl(collectivePath, filePath, directoryName, asCollection = true)
+            val userId = userIdResolver.requireUserId() ?: return userIdUnknown()
+            val url = buildWebDavUrl(userId, collectivePath, filePath, directoryName, asCollection = true)
                 ?: return unbuildableUrl()
             val request = Request
                 .Builder()
@@ -203,7 +216,8 @@ class PageBodyService
             fileName: String,
             body: RequestBody,
         ): ApiResult<String?> {
-            val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
+            val userId = userIdResolver.requireUserId() ?: return userIdUnknown()
+            val url = buildWebDavUrl(userId, collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val request = Request
                 .Builder()
                 .url(url)
@@ -237,7 +251,8 @@ class PageBodyService
             fileName: String,
             ifMatch: String? = null,
         ): ApiResult<Unit> {
-            val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
+            val userId = userIdResolver.requireUserId() ?: return userIdUnknown()
+            val url = buildWebDavUrl(userId, collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val builder = Request
                 .Builder()
                 .url(url)
@@ -264,7 +279,8 @@ class PageBodyService
             fileName: String,
             target: java.io.File,
         ): ApiResult<String?> {
-            val url = buildWebDavUrl(collectivePath, filePath, fileName) ?: return unbuildableUrl()
+            val userId = userIdResolver.requireUserId() ?: return userIdUnknown()
+            val url = buildWebDavUrl(userId, collectivePath, filePath, fileName) ?: return unbuildableUrl()
             val request = Request
                 .Builder()
                 .url(url)
@@ -350,24 +366,25 @@ class PageBodyService
             }
 
         /**
-         * Build a fully-qualified WebDAV URL string for `(collectivePath,
-         * filePath, fileName)`. Exposed so the UI can hand attachment URLs
-         * to Coil — `HostInterceptor` rewrites the host at request time
-         * anyway, but we use the real host here so the cache key is stable.
+         * A fully-qualified WebDAV URL string for `(collectivePath,
+         * filePath, fileName)`, for the UI to hand attachment URLs to Coil.
+         * `HostInterceptor` rewrites the host at request time anyway, but
+         * the real host here keeps the cache key stable.
+         *
+         * Built from the user id the account's record already holds, without
+         * asking the server for it. Until [webDavUserId] has one, and for
+         * inputs that fail validation, there is no URL and this throws. Its
+         * callers, `AttachmentRepositoryImpl.remoteUrlFor` and
+         * `AttachmentRepositoryImpl.attachmentsBaseUrl`, catch that as "no
+         * URL", and build again when [webDavUserId] changes.
          */
         fun resourceUrl(
             collectivePath: String,
             filePath: String,
             fileName: String,
         ): String =
-            buildWebDavUrl(collectivePath, filePath, fileName)
-                // Keeps the throwing contract, unlike the `ApiResult`
-                // entry points above: this returns a bare `String` for Coil
-                // and `AttachmentRepositoryImpl.remoteUrlFor` already
-                // try/catches it into "no remote url". The other two callers
-                // there (`urlFor`, `attachmentsBaseUrl`) return `String?`
-                // and would be the natural place to absorb it too.
-                ?: throw IllegalStateException("Refusing to build a WebDAV URL from unvalidated inputs") // i18n-ignore: caught
+            buildWebDavUrl(tokenStore.getCredentials()?.userId, collectivePath, filePath, fileName)
+                ?: throw IllegalStateException("No WebDAV URL: no user id yet, or unvalidated inputs") // i18n-ignore: caught
 
         /**
          * B-68: every WebDAV entry point maps an unbuildable URL to this
@@ -391,8 +408,32 @@ class PageBodyService
          */
         private fun unbuildableUrl(): ApiResult<Nothing> = appFailure(AppFailure.UnsafePath)
 
-        /** Null when the URL can't be built — see [unbuildableUrl]. */
+        /**
+         * Null once the account's user id can be had, asking for it if need
+         * be, as every entry point here does first; otherwise the retryable
+         * error they return without it. For work that has to know its
+         * WebDAV calls can be made before it does something it can't take
+         * back.
+         */
+        suspend fun missingUserId(): ApiResult<Nothing>? = if (userIdResolver.requireUserId() == null) userIdUnknown() else null
+
+        /** Retryable, as an unreachable server is: the id comes from that server. */
+        private fun userIdUnknown(): ApiResult<Nothing> =
+            ApiResult.NetworkError(IOException("The account's user id isn't known yet")) // i18n-ignore: never shown
+
+        /**
+         * The account's user id as its record holds it, following every
+         * change; URLs built from [resourceUrl] are built again from it.
+         */
+        val webDavUserId: Flow<String?> get() = userIdResolver.id
+
+        /**
+         * Null without a [userId], or when the URL can't be built: see
+         * [unbuildableUrl]. The entry points that send pass the id
+         * [userIdResolver] gave them; [resourceUrl] passes the record's.
+         */
         private fun buildWebDavUrl(
+            userId: String?,
             collectivePath: String,
             filePath: String,
             fileName: String,
@@ -400,12 +441,13 @@ class PageBodyService
         ): String? {
             val credentials = tokenStore.getCredentials() ?: return null
             val base = credentials.host.toHttpUrlOrNull() ?: return null
+            if (userId == null) return null
             val builder = base
                 .newBuilder()
                 .addPathSegment("remote.php")
                 .addPathSegment("dav")
                 .addPathSegment("files")
-                .addPathSegment(credentials.loginName)
+                .addPathSegment(userId)
             // S-14′: every server-supplied segment is validated before
             // being spliced into the URL. `addPathSegment` percent-encodes
             // an embedded `/` but leaves `..` intact — without this gate a

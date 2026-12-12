@@ -462,7 +462,7 @@ class AccountScopedMutationsIntegrationTest {
                     collectives,
                     env.pageRepository,
                     prefs,
-                    CurrentUser(userApi, prefs, env.accountGeneration),
+                    CurrentUser(userApi, env.tokenStore, env.accountGeneration),
                     env.alertRepository,
                     env.accountGeneration,
                 )

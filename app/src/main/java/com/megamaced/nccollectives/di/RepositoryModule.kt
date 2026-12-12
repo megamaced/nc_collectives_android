@@ -1,7 +1,9 @@
 package com.megamaced.nccollectives.di
 
 import com.megamaced.nccollectives.data.auth.AccountSwitcher
+import com.megamaced.nccollectives.data.auth.CurrentUser
 import com.megamaced.nccollectives.data.auth.ExpiredSessionHandler
+import com.megamaced.nccollectives.data.auth.UserIdResolver
 import com.megamaced.nccollectives.data.repository.AlertRepositoryImpl
 import com.megamaced.nccollectives.data.repository.AttachmentRepositoryImpl
 import com.megamaced.nccollectives.data.repository.CollectiveRepositoryImpl
@@ -48,4 +50,8 @@ abstract class RepositoryModule {
      */
     @Binds
     abstract fun bindExpiredSessionHandler(impl: AccountSwitcher): ExpiredSessionHandler
+
+    /** `PageBodyService` builds WebDAV paths from the user id `CurrentUser` resolves. */
+    @Binds
+    abstract fun bindUserIdResolver(impl: CurrentUser): UserIdResolver
 }

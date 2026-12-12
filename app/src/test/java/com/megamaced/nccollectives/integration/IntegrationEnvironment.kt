@@ -19,6 +19,7 @@ import com.megamaced.nccollectives.data.auth.AccountGeneration
 import com.megamaced.nccollectives.data.auth.SessionManager
 import com.megamaced.nccollectives.data.auth.StoredCredentials
 import com.megamaced.nccollectives.data.auth.TokenStore
+import com.megamaced.nccollectives.data.auth.UserIdResolver
 import com.megamaced.nccollectives.data.db.NcCollectivesDatabase
 import com.megamaced.nccollectives.data.db.entity.AttachmentEntity
 import com.megamaced.nccollectives.data.db.entity.CollectiveEntity
@@ -33,6 +34,8 @@ import com.megamaced.nccollectives.domain.repository.AttachmentRepository
 import com.megamaced.nccollectives.sync.SyncScheduler
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.tls.HandshakeCertificates
@@ -259,7 +262,14 @@ internal class IntegrationEnvironment private constructor(
         const val COLLECTIVE_ID = 7L
         const val COLLECTIVE_PATH = ".Collectives/Wiki"
 
-        fun create(configureClient: OkHttpClient.Builder.() -> Unit = {}): IntegrationEnvironment {
+        /**
+         * [sessionManagerFor] builds the session the client reports 401s to:
+         * a relaxed mock unless a test needs the real streak.
+         */
+        fun create(
+            sessionManagerFor: (TokenStore, AccountGeneration) -> SessionManager = { _, _ -> mockk(relaxed = true) },
+            configureClient: OkHttpClient.Builder.() -> Unit = {},
+        ): IntegrationEnvironment {
             val context = ApplicationProvider.getApplicationContext<Context>()
             forgetFileProviderRoots()
             // Synchronous executor so `SyncScheduler`'s enqueues settle
@@ -296,9 +306,12 @@ internal class IntegrationEnvironment private constructor(
                     host = server.url("/").toString().trimEnd('/'),
                     loginName = LOGIN_NAME,
                     appPassword = "app-password",
+                    // Resolved, and the same as the login: the account shape
+                    // most tests mean. `DavUserIdIntegrationTest` covers the rest.
+                    userId = LOGIN_NAME,
                 )
-            val sessionManager = mockk<SessionManager>(relaxed = true)
             val accountGeneration = AccountGeneration()
+            val sessionManager = sessionManagerFor(tokenStore, accountGeneration)
 
             val client = NetworkModule
                 .provideOkHttpClient(
@@ -329,7 +342,7 @@ internal class IntegrationEnvironment private constructor(
                 sessionManager = sessionManager,
                 client = client,
                 api = api,
-                bodyService = PageBodyService(callFactory, tokenStore),
+                bodyService = PageBodyService(callFactory, tokenStore, StoredUserIdOnly(tokenStore)),
                 accountGeneration = accountGeneration,
                 syncScheduler = SyncScheduler(context, userPreferences),
                 notificationsApi = NetworkModule.provideNotificationsApi(retrofit),
@@ -356,4 +369,13 @@ internal class IntegrationEnvironment private constructor(
 
         const val LOGIN_NAME = "alice"
     }
+}
+
+/** A [UserIdResolver] that never asks: the account's stored id is all there is. */
+internal class StoredUserIdOnly(
+    private val tokenStore: TokenStore,
+) : UserIdResolver {
+    override suspend fun requireUserId(): String? = tokenStore.getCredentials()?.userId
+
+    override val id: Flow<String?> = flow { emit(tokenStore.getCredentials()?.userId) }
 }

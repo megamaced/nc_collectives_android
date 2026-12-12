@@ -176,7 +176,7 @@ class PageReaderRefreshTest {
             mockk { every { observeCollectives() } returns flowOf(emptyList()) },
             mockk {
                 every { observeForPage(PAGE_ID) } returns flowOf(emptyList())
-                coEvery { attachmentsBaseUrl(PAGE_ID) } returns null
+                every { attachmentsBaseUrl(PAGE_ID) } returns flowOf(null)
             },
             mockk(),
             mockk<UserPreferences> { every { flow } returns flowOf(UserPrefs(pageOpenMode = PageOpenMode.Read)) },

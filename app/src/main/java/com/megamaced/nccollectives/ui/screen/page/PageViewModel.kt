@@ -339,7 +339,9 @@ class PageViewModel
 
         init {
             viewModelScope.launch {
-                _imageBaseUrl.value = attachmentRepository.attachmentsBaseUrl(pageId)
+                // A state flow drops an unchanged value, so the reader only
+                // re-renders when the base actually changes.
+                attachmentRepository.attachmentsBaseUrl(pageId).collect { _imageBaseUrl.value = it }
             }
             viewModelScope.launch { decideOpenState() }
             // B-58: revalidate on every open, not just when the body is

@@ -67,7 +67,7 @@ class PageOpenStateTest {
     }
     private val attachments = mockk<AttachmentRepository>(relaxed = true) {
         every { observeForPage(any()) } returns flowOf(emptyList())
-        coEvery { attachmentsBaseUrl(any()) } returns null
+        every { attachmentsBaseUrl(any()) } returns flowOf(null)
     }
     private val userPreferences = mockk<UserPreferences> { every { flow } returns prefs }
 

@@ -136,7 +136,7 @@ class HostInterceptor
              * WebDAV is the entire list. [PageBodyService.resourceUrl] is the
              * only thing in the app that constructs an absolute URL on the
              * stored host, and everything it builds is
-             * `<prefix>/remote.php/dav/files/<login>/…` — page bodies,
+             * `<prefix>/remote.php/dav/files/<user id>/…` — page bodies,
              * attachment uploads, and the attachment URLs handed to Coil and
              * to Markwon. Every other authenticated call is a Retrofit one
              * and arrives on [PLACEHOLDER_HOST] instead, so nothing

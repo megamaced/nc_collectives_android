@@ -206,33 +206,17 @@ class UserPreferences
         val syncStatus: Flow<SyncStatus> = context.dataStore.data.map { it.toSyncStatus() }
 
         /**
-         * The signed-in account's server user id, once `CurrentUser` has
-         * asked. Account-scoped: an account switch clears it.
-         */
-        val currentUserId: Flow<String?> = context.dataStore.data.map { it[KEY_CURRENT_USER_ID] }
-
-        /**
-         * Store [userId] only if [stillCurrent] holds *inside* the write.
-         * DataStore serialises edits, and `clearAccountScoped` is one, so the
-         * check can't pass for an account a switch has already cleared.
-         */
-        suspend fun setCurrentUserId(
-            userId: String,
-            stillCurrent: () -> Boolean,
-        ) {
-            context.dataStore.edit { prefs ->
-                if (stillCurrent()) prefs[KEY_CURRENT_USER_ID] = userId
-            }
-        }
-
-        /**
          * Whether the signed-in account's server provides notifications:
          * null until it has been asked, false when it answered that it
-         * doesn't. Account-scoped, like [currentUserId].
+         * doesn't. Account-scoped: an account switch clears it.
          */
         val notificationsSupported: Flow<Boolean?> = context.dataStore.data.map { it[KEY_NOTIFICATIONS_SUPPORTED] }
 
-        /** Store [supported] only if [stillCurrent] holds inside the write; see [setCurrentUserId]. */
+        /**
+         * Store [supported] only if [stillCurrent] holds *inside* the write.
+         * DataStore serialises edits, and `clearAccountScoped` is one, so the
+         * check can't pass for an account a switch has already cleared.
+         */
         suspend fun setNotificationsSupported(
             supported: Boolean,
             stillCurrent: () -> Boolean,
@@ -311,7 +295,7 @@ class UserPreferences
          * Stamp a clean sync. Clears any recorded failure: the UI should say
          * "synced 2 minutes ago", not keep showing an error the next sync
          * already recovered from. Only if [stillCurrent] holds inside the
-         * write, as in [setCurrentUserId]: a sync is the account's.
+         * write, as in [setNotificationsSupported]: a sync is the account's.
          */
         suspend fun recordSyncSuccess(
             epochMillis: Long,
@@ -462,7 +446,6 @@ class UserPreferences
             val KEY_COLLECTIVE_SORT = stringPreferencesKey("collective_sort")
             val KEY_START_SCREEN = stringPreferencesKey("start_screen")
             val KEY_DEFAULT_COLLECTIVE_ID = longPreferencesKey("default_collective_id")
-            val KEY_CURRENT_USER_ID = stringPreferencesKey("current_user_id")
             val KEY_NOTIFICATIONS_SUPPORTED = booleanPreferencesKey("notifications_supported")
             val KEY_SERVER_VERSION = stringPreferencesKey("last_seen_server_version")
             val KEY_SYNC_LAST_SUCCESS_AT = longPreferencesKey("sync_last_success_at")

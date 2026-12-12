@@ -112,9 +112,11 @@ interface AttachmentRepository {
     /**
      * Absolute URL of the `.attachments.<pageId>` directory itself, with a
      * trailing slash. Used by the markdown renderer to resolve relative
-     * image refs like `![](photo.jpg)`.
+     * image refs like `![](photo.jpg)`. Null until both the account's user
+     * id and the page row are known; emits again only when the URL changes:
+     * either arrives, or the page moves.
      */
-    suspend fun attachmentsBaseUrl(pageId: Long): String?
+    fun attachmentsBaseUrl(pageId: Long): Flow<String?>
 
     /**
      * Move every attachment row for [oldPageId] — and the staged bytes

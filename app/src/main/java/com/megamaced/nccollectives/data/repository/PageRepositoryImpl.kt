@@ -1037,6 +1037,11 @@ class PageRepositoryImpl
             } catch (e: AppFailureException) {
                 return appFailure(e.reason)
             }
+            // The initial body is a WebDAV write, which needs the user id.
+            // Asked for before the page exists: a body queued for want of it
+            // would be based on no version, while the created page already
+            // has one, and the flush would take that for someone else's edit.
+            if (body.isNotEmpty()) bodyService.missingUserId()?.let { return it }
             // OCS-1: `POST /pages/{parentId}` handles indexing, naming, and
             // folder promotion atomically on the server. Replaces the
             // previous WebDAV PUT + refresh-poll dance — which raced under

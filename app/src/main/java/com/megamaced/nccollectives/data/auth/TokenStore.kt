@@ -16,6 +16,12 @@ data class StoredCredentials(
     val host: String,
     val loginName: String,
     val appPassword: String,
+    /**
+     * The account's user id on the server, once `CurrentUser` has learnt
+     * it: what WebDAV paths are built from. Not the login name, which may
+     * differ in case or be an email address. Null until it is known.
+     */
+    val userId: String? = null,
 )
 
 /**
@@ -41,11 +47,14 @@ fun accountIdOf(
 ): String = "$loginName@${host.trimEnd('/')}"
 
 @Serializable
-private data class PersistedAccount(
+internal data class PersistedAccount(
     val id: String,
     val host: String,
     val loginName: String,
     val appPassword: String,
+    // Defaulted so an account stored before the id was recorded loads as
+    // one whose id is not known yet.
+    val userId: String? = null,
 )
 
 /**
@@ -73,12 +82,48 @@ internal fun nextActiveAfterRemoval(
  * write.
  */
 @Serializable
-private data class AccountStore(
+internal data class AccountStore(
     val accounts: List<PersistedAccount> = emptyList(),
     val activeId: String? = null,
 ) {
     val active: PersistedAccount?
         get() = accounts.firstOrNull { it.id == activeId }
+
+    /**
+     * This store with [userId] recorded on the account [accountId], or null
+     * when the lookup that found it no longer counts: [stillCurrent] says the
+     * account has changed since, the account is gone, or it is no longer the
+     * record the lookup was made for. [appPassword] tells the last two apart:
+     * signing in again, or removing the account and adding it back, replaces
+     * the record under the same id with a new app password, and a lookup made
+     * with the old one must not land on it.
+     */
+    fun withUserId(
+        accountId: String,
+        appPassword: String,
+        userId: String,
+        stillCurrent: () -> Boolean,
+    ): AccountStore? {
+        if (!stillCurrent()) return null
+        val account = accounts.firstOrNull { it.id == accountId } ?: return null
+        if (account.appPassword != appPassword) return null
+        return copy(accounts = accounts.map { if (it.id == accountId) it.copy(userId = userId) else it })
+    }
+
+    /**
+     * This store with a freshly signed-in credential stored and active. It
+     * replaces any record for the same login on the same host, user id and
+     * all: the id is asked for again for the new credential.
+     */
+    fun signedIn(
+        host: String,
+        loginName: String,
+        appPassword: String,
+    ): AccountStore {
+        val id = accountIdOf(host, loginName)
+        val entry = PersistedAccount(id = id, host = host, loginName = loginName, appPassword = appPassword)
+        return AccountStore(accounts = accounts.filterNot { it.id == id } + entry, activeId = id)
+    }
 }
 
 /**
@@ -179,7 +224,7 @@ class TokenStore
         /** Credentials for the active account, or null when signed out. */
         fun getCredentials(): StoredCredentials? =
             read().active?.let {
-                StoredCredentials(host = it.host, loginName = it.loginName, appPassword = it.appPassword)
+                StoredCredentials(host = it.host, loginName = it.loginName, appPassword = it.appPassword, userId = it.userId)
             }
 
         /** Every account on the device, oldest first, without their passwords. */
@@ -201,15 +246,32 @@ class TokenStore
             loginName: String,
             appPassword: String,
         ): String {
-            val id = accountIdOf(host, loginName)
-            val entry = PersistedAccount(id = id, host = host, loginName = loginName, appPassword = appPassword)
-            synchronized(storeLock) {
-                val current = readLocked()
-                val accounts = current.accounts.filterNot { it.id == id } + entry
-                writeLocked(AccountStore(accounts = accounts, activeId = id))
-            }
-            return id
+            synchronized(storeLock) { writeLocked(readLocked().signedIn(host, loginName, appPassword)) }
+            return accountIdOf(host, loginName)
         }
+
+        /**
+         * Record [userId] as the server's id for [accountId], whose record
+         * held [appPassword] when the id was asked for. Returns whether it was
+         * recorded.
+         *
+         * [stillCurrent] is checked under the store's lock, which every
+         * credential change also takes, so a switch, sign-out or removal
+         * cannot land between the check and the write. The record is matched
+         * on its app password as well, because signing in again to the active
+         * account replaces it without a switch (see [AccountStore.withUserId]).
+         */
+        fun recordUserId(
+            accountId: String,
+            appPassword: String,
+            userId: String,
+            stillCurrent: () -> Boolean,
+        ): Boolean =
+            synchronized(storeLock) {
+                val updated = readLocked().withUserId(accountId, appPassword, userId, stillCurrent) ?: return@synchronized false
+                writeLocked(updated)
+                true
+            }
 
         /**
          * Point the store at a different stored account. Returns false — and

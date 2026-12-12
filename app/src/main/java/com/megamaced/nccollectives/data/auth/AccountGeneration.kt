@@ -1,6 +1,9 @@
 package com.megamaced.nccollectives.data.auth
 
-import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -52,20 +55,23 @@ import javax.inject.Singleton
 class AccountGeneration
     @Inject
     constructor() {
-        private val generation = AtomicLong(0)
+        private val generation = MutableStateFlow(0L)
+
+        /** The generation as it moves: for state that follows the active account's record. */
+        val changes: StateFlow<Long> = generation.asStateFlow()
 
         /**
          * Capture before issuing the network request whose response will be
          * written, not after it returns — the point is to notice a wipe that
          * happened while the request was in flight.
          */
-        fun current(): Long = generation.get()
+        fun current(): Long = generation.value
 
         /**
          * Whether a write captured at [captured] may still be committed: no
          * switch has begun since, and none was under way when it was taken.
          */
-        fun isCurrent(captured: Long): Boolean = captured % 2 == 0L && generation.get() == captured
+        fun isCurrent(captured: Long): Boolean = captured % 2 == 0L && generation.value == captured
 
         /**
          * A switch or sign-out begins: nothing issued under the current
@@ -73,7 +79,7 @@ class AccountGeneration
          * [LocalDataWiper] before it touches anything.
          */
         fun invalidate() {
-            generation.updateAndGet { if (it % 2 == 0L) it + 1 else it + 2 }
+            generation.update { if (it % 2 == 0L) it + 1 else it + 2 }
         }
 
         /**
@@ -83,6 +89,6 @@ class AccountGeneration
          * before the state it publishes lets any new work start.
          */
         fun settle() {
-            generation.updateAndGet { if (it % 2 == 0L) it + 2 else it + 1 }
+            generation.update { if (it % 2 == 0L) it + 2 else it + 1 }
         }
     }

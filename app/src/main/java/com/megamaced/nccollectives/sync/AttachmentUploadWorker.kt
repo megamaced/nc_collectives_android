@@ -193,6 +193,15 @@ class AttachmentUploadWorker
                         continue
                     }
 
+                    // The PUT's path needs the user id. Had here, so the
+                    // check below comes after any wait for it, whatever the
+                    // steps above did or didn't ask.
+                    val noUserId = bodyService.missingUserId()
+                    if (noUserId != null) {
+                        val action = settleUploadFailure(row.id, noUserId, attemptsSoFar, generation) ?: return Result.success()
+                        if (action == UploadFailureAction.RetryLater) retry = true
+                        continue
+                    }
                     // Issue #56: one cancelled since the claim is not sent.
                     // Its tombstone is the next run's, and goes without a
                     // DELETE.
