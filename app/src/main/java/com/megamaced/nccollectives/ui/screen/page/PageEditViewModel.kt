@@ -5,7 +5,6 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.megamaced.nccollectives.R
-import com.megamaced.nccollectives.data.api.ApiResult
 import com.megamaced.nccollectives.data.api.userMessage
 import com.megamaced.nccollectives.domain.model.DraftBase
 import com.megamaced.nccollectives.domain.model.SaveOutcome
@@ -16,8 +15,11 @@ import com.megamaced.nccollectives.util.UiText
 import com.megamaced.nccollectives.util.uiText
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -40,6 +42,18 @@ data class PageEditUiState(
      * screen now holds the close until this has been shown.
      */
     val saveNotice: UiText? = null,
+    /**
+     * Why there is nothing to edit: the page's body couldn't be loaded, and
+     * no draft with its base was kept. Shown in place of the editor, with a
+     * retry.
+     */
+    val loadError: UiText? = null,
+    /**
+     * The editor holds a draft kept across a restart with nothing to save it
+     * against: the version it was written from is unknown, so it can't be
+     * saved over the page. Shown, and copyable, but not saveable.
+     */
+    val draftWithoutBase: Boolean = false,
 )
 
 @HiltViewModel
@@ -61,6 +75,16 @@ class PageEditViewModel
         val imageBaseUrl: StateFlow<String?> = _imageBaseUrl.asStateFlow()
 
         /**
+         * The text a save in this session landed with, as saved or queued:
+         * the cache or the queue now holds that version, so the buffer is
+         * saved against it. The text sent, not the buffer as it is when the
+         * answer comes back. Not kept across process death, so a draft
+         * restored without a base is never paired with whatever the cache
+         * holds by then. Declared ahead of `init`, as everything it reads is.
+         */
+        private val landed = MutableStateFlow<String?>(null)
+
+        /**
          * The editor's live text — the authoritative copy of what the user
          * has typed.
          *
@@ -80,7 +104,48 @@ class PageEditViewModel
          */
         val draftBody: StateFlow<String> = savedStateHandle.getStateFlow(KEY_DRAFT, "")
 
+        private val baseDigest: StateFlow<String?> = savedStateHandle.getStateFlow<String?>(KEY_BASE_DIGEST, null)
+
+        /**
+         * Whether the buffer has something to be saved against: the base it
+         * was seeded from (a body as loaded or cached, "" included, or a
+         * draft restored with its base), or a save that landed in this
+         * session. Without either, a save would pair the buffer with a
+         * version it never saw.
+         */
+        val canSave: StateFlow<Boolean> =
+            combine(baseDigest, landed) { base, saved -> base != null || saved != null }
+                .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+        /**
+         * Whether closing would lose text: measured against the base the
+         * buffer was seeded from, which a draft restored across a restart
+         * keeps even when the cache has no body to compare with.
+         */
+        val hasUnsavedChanges: StateFlow<Boolean> =
+            combine(draftBody, baseDigest, landed, savedStateHandle.getStateFlow(KEY_SEEDED, false)) { draft, base, saved, seeded ->
+                when {
+                    base != null -> DraftBase.digestOf(draft) != base
+
+                    saved != null -> draft != saved
+
+                    // Filled, with nothing to save it against: the text is
+                    // only here.
+                    else -> seeded
+                }
+            }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
         init {
+            loadBody()
+        }
+
+        /** Load the body again, after [PageEditUiState.loadError]. */
+        fun retryLoad() {
+            if (_uiState.value.isLoadingBody) return
+            loadBody()
+        }
+
+        private fun loadBody() {
             viewModelScope.launch {
                 // R-37: keep the spinner up across both getPage AND fetchBody,
                 // and stage `initialBody` exactly once at the end. The
@@ -88,7 +153,7 @@ class PageEditViewModel
                 // yet) and then overwrote it when fetchBody returned — a
                 // user typing in that brief gap would see their text vanish
                 // when the body arrived.
-                _uiState.update { it.copy(isLoadingBody = true) }
+                _uiState.update { it.copy(isLoadingBody = true, loadError = null) }
                 val pageExists = repository.getPage(pageId) != null
                 // B-58: revalidate rather than fetching only when the body is
                 // missing. Editing a stale body is worse than viewing one —
@@ -101,18 +166,24 @@ class PageEditViewModel
                 val current = if (pageExists) repository.getPage(pageId) else null
                 _imageBaseUrl.value = attachmentRepository.attachmentsBaseUrl(pageId)
                 seedDraft(current?.bodyMd, current?.takeUnless { it.bodyFromQueue }?.bodyEtag)
+                // A failed revalidation over a cached body is the offline
+                // case, and the editor still works there: the save path
+                // queues the edit for `EditFlushWorker`. Without a body, a
+                // GET that failed and one whose answer wasn't kept (a sync
+                // moved the page while it was out) leave nothing to edit.
+                // A draft kept across a restart is never re-seeded, so it is
+                // saveable only with the base it was written from; one
+                // without (its save had landed, and the process died before
+                // the editor closed) is shown, not saved.
+                val hasBase = savedStateHandle.get<String>(KEY_BASE_DIGEST) != null
+                val withoutBase = !hasBase && savedStateHandle.get<Boolean>(KEY_SEEDED) == true
                 _uiState.update {
                     it.copy(
                         title = current?.title.orEmpty(),
                         initialBody = current?.bodyMd,
                         isLoadingBody = false,
-                        // Only complain when there's nothing to edit. A failed
-                        // revalidation over a cached body is the offline case,
-                        // and the editor still works there — the save path
-                        // queues the edit for `EditFlushWorker`.
-                        saveError = refreshed
-                            ?.takeIf { it !is ApiResult.Success<*> && current?.bodyMd == null }
-                            ?.userMessage(),
+                        loadError = if (hasBase || withoutBase) null else refreshed?.userMessage() ?: uiText(R.string.edit_body_not_loaded),
+                        draftWithoutBase = withoutBase,
                     )
                 }
             }
@@ -176,7 +247,7 @@ class PageEditViewModel
         }
 
         fun save() {
-            if (_uiState.value.isSaving) return
+            if (_uiState.value.isSaving || !hasSaveBase()) return
             _uiState.update { it.copy(isSaving = true, saveError = null, saveNotice = null) }
             viewModelScope.launch {
                 // The draft is the single source of truth — the screen no
@@ -191,12 +262,36 @@ class PageEditViewModel
                 val base = savedStateHandle.get<String>(KEY_BASE_DIGEST)?.let {
                     DraftBase(savedStateHandle.get<String>(KEY_BASE_ETAG), it)
                 }
-                val outcome = repository.saveBody(pageId, draftBody.value, base)
-                // Saved, queued or kept as a conflict draft: from here the
-                // cache or the queue says what the text is written against.
-                if (outcome !is SaveOutcome.Error) {
-                    savedStateHandle[KEY_BASE_ETAG] = null
-                    savedStateHandle[KEY_BASE_DIGEST] = null
+                val sent = draftBody.value
+                val sentAfter = landed.value
+                val outcome = repository.saveBody(pageId, sent, base)
+                when (outcome) {
+                    // The cache or the queue now holds the text sent, which
+                    // the next save is written against.
+                    SaveOutcome.Saved, SaveOutcome.Queued -> {
+                        savedStateHandle[KEY_BASE_ETAG] = null
+                        savedStateHandle[KEY_BASE_DIGEST] = null
+                        landed.value = sent
+                    }
+
+                    // The buffer is still written from the version it was
+                    // sent against, so that stays its base, and a save can
+                    // be tried again: the repository writes it only while
+                    // the page still holds that text (a 412 that was only
+                    // the server rewriting its ETag), and reports a conflict
+                    // again otherwise. A save written after an earlier one
+                    // landed was sent against that one's text.
+                    SaveOutcome.Conflict -> {
+                        if (base == null && sentAfter != null) {
+                            savedStateHandle[KEY_BASE_ETAG] = null
+                            savedStateHandle[KEY_BASE_DIGEST] = DraftBase.digestOf(sentAfter)
+                            landed.value = null
+                        }
+                    }
+
+                    is SaveOutcome.Error -> {
+                        Unit
+                    }
                 }
                 _uiState.update {
                     when (outcome) {
@@ -219,6 +314,8 @@ class PageEditViewModel
                 }
             }
         }
+
+        private fun hasSaveBase(): Boolean = savedStateHandle.get<String>(KEY_BASE_DIGEST) != null || landed.value != null
 
         fun dismissError() {
             _uiState.update { it.copy(saveError = null) }

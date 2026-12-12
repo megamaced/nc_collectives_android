@@ -71,6 +71,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.megamaced.nccollectives.R
 import com.megamaced.nccollectives.ui.attachment.rememberCameraCapture
 import com.megamaced.nccollectives.ui.attachment.uriDisplayName
+import com.megamaced.nccollectives.ui.components.ErrorState
 import com.megamaced.nccollectives.ui.components.LoadingState
 import com.megamaced.nccollectives.ui.components.MarkdownView
 import com.megamaced.nccollectives.ui.components.SnackbarStatusEffect
@@ -86,6 +87,8 @@ internal fun PageEditScreen(
 ) {
     val ui by viewModel.uiState.collectAsStateWithLifecycle()
     val draftBody by viewModel.draftBody.collectAsStateWithLifecycle()
+    val canSave by viewModel.canSave.collectAsStateWithLifecycle()
+    val hasUnsavedChanges by viewModel.hasUnsavedChanges.collectAsStateWithLifecycle()
     val imageBaseUrl by viewModel.imageBaseUrl.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
@@ -154,7 +157,6 @@ internal fun PageEditScreen(
 
     SnackbarStatusEffect(ui.saveError, snackbarHostState, viewModel::dismissError)
 
-    val hasUnsavedChanges = ui.initialBody != null && draftBody != ui.initialBody
     val tryClose: () -> Unit = {
         if (hasUnsavedChanges) showDiscardPrompt = true else onClose()
     }
@@ -262,7 +264,7 @@ internal fun PageEditScreen(
                     }
                     IconButton(
                         onClick = viewModel::save,
-                        enabled = !ui.isSaving && !ui.isLoadingBody,
+                        enabled = !ui.isSaving && !ui.isLoadingBody && ui.loadError == null && canSave,
                     ) {
                         if (ui.isSaving) {
                             CircularProgressIndicator(
@@ -290,6 +292,10 @@ internal fun PageEditScreen(
                     LoadingState()
                 }
 
+                ui.loadError != null -> {
+                    ErrorState(message = checkNotNull(ui.loadError), onRetry = viewModel::retryLoad)
+                }
+
                 previewing -> {
                     Column(
                         modifier = Modifier
@@ -307,6 +313,14 @@ internal fun PageEditScreen(
                     // the keyboard, so with the keyboard up the toolbar sits
                     // directly on it, and with it down, on the navigation bar.
                     Column(modifier = Modifier.fillMaxSize()) {
+                        if (ui.draftWithoutBase) {
+                            Text(
+                                text = stringResource(R.string.edit_draft_without_base),
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                         BasicTextField(
                             value = fieldValue,
                             onValueChange = updateField,

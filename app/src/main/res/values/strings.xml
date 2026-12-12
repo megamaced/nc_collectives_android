@@ -258,6 +258,10 @@
     <!-- Editing. -->
     <!-- The preferred collaborative editor isn't available on this server, so the plain one opens instead. -->
     <string name="edit_collaborative_unavailable">Collaborative editor unavailable. Opening the plain editor.</string>
+    <!-- The editor couldn't get the page's current text, so there is nothing to edit yet. Shown with a Retry button. -->
+    <string name="edit_body_not_loaded">Couldn\'t load this page\'s text. Try again.</string>
+    <!-- Above a draft kept after the app was closed, when the page version it was written from is unknown. Save is disabled. -->
+    <string name="edit_draft_without_base">This draft can\'t be saved: the page version it was written from is unknown. Copy what you need from it.</string>
     <string name="edit_saved_as_draft">Page changed on the server. Your edits were saved as a draft you can resolve on the page.</string>
     <string name="web_editor_open_failed">Couldn\'t open the collaborative editor</string>
     <!-- The server's HTTPS certificate couldn't be checked, so the collaborative editor wasn't loaded. -->

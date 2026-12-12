@@ -6,6 +6,7 @@ import com.megamaced.nccollectives.data.db.entity.EditQueueEntity
 import com.megamaced.nccollectives.domain.model.DraftBase
 import com.megamaced.nccollectives.domain.model.SaveOutcome
 import com.megamaced.nccollectives.ui.navigation.Destination
+import com.megamaced.nccollectives.ui.screen.page.PageEditUiState
 import com.megamaced.nccollectives.ui.screen.page.PageEditViewModel
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +162,76 @@ class DraftBaseVersionIntegrationTest {
 
             assertEquals(SaveOutcome.Saved, outcome)
             assertEquals("\"A\"", dispatcher.requestsWithMethod("PUT").single().getHeader("If-Match"))
+        }
+
+    /** An editor on page 12, cached as [body] at [etag], loaded and edited to [edit]. */
+    private suspend fun editorEditing(
+        body: String,
+        etag: String,
+        edit: String,
+    ): PageEditViewModel {
+        env.seedPage(id = 12, bodyMd = body, bodyEtag = etag, bodyTimestamp = 100)
+        val editor =
+            PageEditViewModel(SavedStateHandle(mapOf(Destination.PageEdit.ARG_PAGE_ID to 12L)), env.pageRepository, mockk(relaxed = true))
+        editor.uiState.first { !it.isLoadingBody && it.title == "Page 12" }
+        editor.onBodyChanged(edit)
+        return editor
+    }
+
+    private suspend fun PageEditViewModel.saveAndWait(): PageEditUiState {
+        save()
+        return uiState.first { !it.isSaving }
+    }
+
+    /**
+     * Issue #34's 412: the server only rewrote the ETag, and the retry
+     * against the one it sends now fails before writing. The edit is kept
+     * as a conflict, and once the server answers, saving again writes it,
+     * still conditionally, over the same text it was written from.
+     */
+    @Test
+    fun aRewrittenEtag412WhoseRetryFailed_canBeSavedAgain() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            dispatcher
+                .on(".md", OcsResponses.webDav(304), OcsResponses.webDav(200, etag = "\"A\"").setBody("A's text"), method = "GET")
+                .on(".md", OcsResponses.webDav(412), OcsResponses.webDav(503), OcsResponses.webDav(204, etag = "\"C\""), method = "PUT")
+            val editor = editorEditing("A's text", "A-gzip", "my edit of A")
+
+            val first = editor.saveAndWait()
+            assertTrue("kept as a conflict", first.saveNotice != null)
+            assertTrue("and Save stays enabled", editor.canSave.value)
+
+            editor.saveAndWait()
+
+            assertEquals(
+                listOf("\"A-gzip\"", "\"A\"", "\"A\""),
+                dispatcher.requestsWithMethod("PUT").map { it.getHeader("If-Match") },
+            )
+            val row = env.db.pageDao().getById(12)
+            assertEquals("my edit of A", row?.bodyMd)
+            assertEquals(null, row?.draftBodyMd)
+            assertEquals(null, env.db.editQueueDao().forPage(12))
+        }
+
+    /** The server's text did change: saving again is a conflict again, and writes nothing over it. */
+    @Test
+    fun aRealConflict_isAConflictAgainWhenSavedAgain() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            dispatcher
+                .on(".md", OcsResponses.webDav(304), OcsResponses.webDav(200, etag = "\"B\"").setBody("B's text"), method = "GET")
+                .on(".md", OcsResponses.webDav(412), method = "PUT")
+            val editor = editorEditing("A's text", "A", "my edit of A")
+
+            editor.saveAndWait()
+            val again = editor.saveAndWait()
+
+            assertTrue("a conflict again", again.saveNotice != null)
+            assertEquals(listOf("\"A\"", "\"A\""), dispatcher.requestsWithMethod("PUT").map { it.getHeader("If-Match") })
+            val row = env.db.pageDao().getById(12)
+            assertEquals("B's text", row?.bodyMd)
+            assertEquals("my edit of A", row?.draftBodyMd)
         }
 
     /**
