@@ -1,0 +1,1 @@
+Fixed loading of pages, images and attachments when your Nextcloud login name differs from your user ID. If the Markdown editor can't load a page and has no cached copy or draft, it shows an error with a Retry button and disables Save.
