@@ -1,7 +1,7 @@
 [versions]
 agp = "9.5.3"
-kotlin = "2.4.21"
-ksp = "2.3.14"
+kotlin = "2.5.0"
+ksp = "2.3.15"
 
 # AndroidX / Jetpack
 coreKtx = "1.19.1"
@@ -51,7 +51,7 @@ prism4j = "2.0.0"
 reorderable = "3.1.0"
 
 # DI
-hilt = "2.60.1"
+hilt = "2.61"
 
 # Logging
 timber = "5.0.1"
@@ -85,7 +85,7 @@ robolectric = "4.18.1"
 androidxTestCore = "1.7.0"
 
 # Tooling
-ktlintPlugin = "14.2.0"
+ktlintPlugin = "15.0.1"
 
 [libraries]
 # Core / Lifecycle
