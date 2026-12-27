@@ -13,7 +13,11 @@ kotlin {
 
 android {
     namespace = "com.megamaced.nccollectives.baselineprofile"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         // 29 to match :app. It also clears the floor `BaselineProfileRule` sets
