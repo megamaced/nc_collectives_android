@@ -1,0 +1,1 @@
+Saving in the Markdown editor is safer. Saving twice in a row no longer overwrites a change someone else made in between, text typed while a save is under way is kept, and saving preserves any earlier conflict draft that contains separate work. If a page can't be saved for that reason, the editor stays open and tells you.
