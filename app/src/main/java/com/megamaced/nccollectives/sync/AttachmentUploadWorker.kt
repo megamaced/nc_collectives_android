@@ -308,12 +308,13 @@ class AttachmentUploadWorker
                                     newName = renamed,
                                 )
                                 if (followed !is SaveOutcome.Saved) {
-                                    // Queued, parked as a conflict, or the
+                                    // Queued, parked as a conflict, refused
+                                    // because another draft is waiting, or the
                                     // body isn't cached. The upload still has
                                     // to proceed under the new name — the
                                     // reference is recoverable (the queue
-                                    // flushes, or the banner asks), the bytes
-                                    // are not.
+                                    // flushes, the banner asks, or the user
+                                    // edits it), the bytes are not.
                                     Timber.w("Couldn't repoint %s at %s yet: %s", row.fileName, renamed, followed)
                                 }
                                 retry = true

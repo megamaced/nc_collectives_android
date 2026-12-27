@@ -2,6 +2,8 @@ package com.megamaced.nccollectives.integration
 
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.megamaced.nccollectives.data.api.AppFailure
+import com.megamaced.nccollectives.data.api.Failure
 import com.megamaced.nccollectives.data.db.entity.EditQueueEntity
 import com.megamaced.nccollectives.domain.model.DraftBase
 import com.megamaced.nccollectives.domain.model.SaveOutcome
@@ -12,16 +14,19 @@ import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.mockwebserver.MockResponse
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.IOException
 
 /**
  * Issue #57: text written from one version of a page is saved against that
@@ -274,5 +279,286 @@ class DraftBaseVersionIntegrationTest {
                     .getById(12)
                     ?.draftBodyMd,
             )
+        }
+
+    /**
+     * A save landed, and the page then synced to someone else's newer
+     * version while the editor stayed open: what is typed next isn't written
+     * from that version, and must not be saved over it.
+     */
+    @Test
+    fun aSecondSaveFromTheSameEditor_isNotWrittenOverAVersionThatOvertookTheFirst() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            dispatcher
+                .on(".md", OcsResponses.webDav(304), OcsResponses.webDav(200, etag = "\"B\"").setBody("B's text"), method = "GET")
+                .on(".md", OcsResponses.webDav(204, etag = "\"A2\""), method = "PUT")
+            val editor = editorEditing("A's text", "A", "first")
+            editor.saveAndWait()
+            env.seedPage(id = 12, bodyMd = "B's text", bodyEtag = "B", bodyTimestamp = 200)
+
+            editor.onBodyChanged("first, then second")
+            val second = editor.saveAndWait()
+
+            assertTrue("a conflict", second.saveNotice != null)
+            assertEquals("only the first was written", 1, dispatcher.requestsWithMethod("PUT").size)
+            val row = env.db.pageDao().getById(12)
+            assertEquals("B's text", row?.bodyMd)
+            assertEquals("first, then second", row?.draftBodyMd)
+        }
+
+    /** With nothing in between, the second save follows the first. */
+    @Test
+    fun aSecondSaveFromTheSameEditor_isWrittenAgainstTheVersionTheFirstMade() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            dispatcher
+                .on(".md", OcsResponses.webDav(304), method = "GET")
+                .on(".md", OcsResponses.webDav(204, etag = "\"A2\""), OcsResponses.webDav(204, etag = "\"A3\""), method = "PUT")
+            val editor = editorEditing("A's text", "A", "first")
+            editor.saveAndWait()
+            editor.onBodyChanged("first, then second")
+            editor.saveAndWait()
+
+            assertEquals(listOf("\"A\"", "\"A2\""), dispatcher.requestsWithMethod("PUT").map { it.getHeader("If-Match") })
+            assertEquals(
+                "first, then second",
+                env.db
+                    .pageDao()
+                    .getById(12)
+                    ?.bodyMd,
+            )
+        }
+
+    // --- A draft already waiting on the page ----------------------------------------
+
+    /** Page 12 at B, with "earlier draft" kept from a conflict nobody has resolved. */
+    private suspend fun seedWaitingDraft() {
+        env.seedPage(id = 12, bodyMd = "B's text", bodyEtag = "B", draftBodyMd = "earlier draft")
+        env.db.editQueueDao().upsert(EditQueueEntity(12, "B", "earlier draft", 1, "CONFLICTED"))
+    }
+
+    private suspend fun assertEarlierDraftStillWaits() {
+        assertEquals(
+            "earlier draft",
+            env.db
+                .pageDao()
+                .getById(12)
+                ?.draftBodyMd,
+        )
+        val row = env.db.editQueueDao().forPage(12)
+        assertEquals("CONFLICTED", row?.status)
+        assertEquals("earlier draft", row?.newBodyMd)
+    }
+
+    @Test
+    fun anOfflineSave_withAnEarlierDraftWaiting_isRefused_notReportedAsKept() =
+        runTest {
+            seedWaitingDraft()
+            env.server.shutdown()
+
+            val outcome = env.pageRepository.saveBody(12, "new edit", basedOn = DraftBase.of("B's text", "B"))
+
+            assertEquals(SaveOutcome.Error(Failure.App(AppFailure.DraftWaiting)), outcome)
+            assertEarlierDraftStillWaits()
+        }
+
+    @Test
+    fun aConflictingSave_withAnEarlierDraftWaiting_isRefused_andLeavesTheDraft() =
+        runTest {
+            seedWaitingDraft()
+            dispatcher
+                .on(".md", OcsResponses.webDav(412), method = "PUT")
+                .on(".md", OcsResponses.webDav(200, etag = "\"C\"").setBody("C's text"), method = "GET")
+
+            val outcome = env.pageRepository.saveBody(12, "new edit", basedOn = DraftBase.of("B's text", "B"))
+
+            assertEquals(SaveOutcome.Error(Failure.App(AppFailure.DraftWaiting)), outcome)
+            assertEarlierDraftStillWaits()
+        }
+
+    @Test
+    fun aSaveThatLands_withAnEarlierDraftWaiting_leavesTheDraft() =
+        runTest {
+            seedWaitingDraft()
+            dispatcher.on(".md", OcsResponses.webDav(204, etag = "\"C\""), method = "PUT")
+
+            assertEquals(SaveOutcome.Saved, env.pageRepository.saveBody(12, "new edit", basedOn = DraftBase.of("B's text", "B")))
+
+            assertEquals(
+                "new edit",
+                env.db
+                    .pageDao()
+                    .getById(12)
+                    ?.bodyMd,
+            )
+            assertEarlierDraftStillWaits()
+        }
+
+    @Test
+    fun textSharedIntoAPage_withAnEarlierDraftWaiting_leavesTheDraft() =
+        runTest {
+            seedWaitingDraft()
+            dispatcher.on(".md", OcsResponses.webDav(204, etag = "\"C\""), method = "PUT")
+
+            assertEquals(SaveOutcome.Saved, env.pageRepository.appendToPage(12, "shared"))
+
+            assertEarlierDraftStillWaits()
+        }
+
+    /**
+     * Text shared into the page while a draft waits, with [answer] held until
+     * the user has chosen "Replace page" and, offline by then, queued it. No
+     * answer means the connection drops there.
+     */
+    private suspend fun shareAnsweredAfterAQueuedReplacement(answer: MockResponse?): SaveOutcome {
+        seedWaitingDraft()
+        dispatcher
+            .on(".md", answer ?: OcsResponses.webDav(503), method = "PUT")
+            .on(".md", OcsResponses.webDav(200, etag = "\"C\"").setBody("C's text"), method = "GET")
+            .whileInFlight(".md") { request ->
+                if (request.method == "PUT") {
+                    runBlocking {
+                        env.db.editQueueDao().upsert(EditQueueEntity(12, null, "earlier draft", 2, "PENDING", forceWrite = true))
+                    }
+                    if (answer == null) throw IOException("dropped")
+                }
+            }
+        return env.pageRepository.appendToPage(12, "shared")
+    }
+
+    private suspend fun assertReplacementStillQueued() {
+        val row = env.db.editQueueDao().forPage(12)
+        assertEquals("earlier draft", row?.newBodyMd)
+        assertEquals("PENDING", row?.status)
+        assertEquals(true, row?.forceWrite)
+        assertEquals(
+            "earlier draft",
+            env.db
+                .pageDao()
+                .getById(12)
+                ?.draftBodyMd,
+        )
+    }
+
+    @Test
+    fun aSaveThatFailsAfterAReplacementWasQueued_leavesTheReplacement() =
+        runTest {
+            val outcome = shareAnsweredAfterAQueuedReplacement(answer = null)
+
+            assertEquals(SaveOutcome.Error(Failure.App(AppFailure.DraftWaiting)), outcome)
+            assertReplacementStillQueued()
+        }
+
+    @Test
+    fun aSaveThatConflictsAfterAReplacementWasQueued_leavesTheReplacement() =
+        runTest {
+            val outcome = shareAnsweredAfterAQueuedReplacement(OcsResponses.webDav(412))
+
+            assertEquals(SaveOutcome.Error(Failure.App(AppFailure.DraftWaiting)), outcome)
+            assertReplacementStillQueued()
+        }
+
+    @Test
+    fun aSaveThatLandsAfterAReplacementWasQueued_leavesTheReplacement() =
+        runTest {
+            val outcome = shareAnsweredAfterAQueuedReplacement(OcsResponses.webDav(204, etag = "\"C\""))
+
+            assertEquals(SaveOutcome.Saved, outcome)
+            assertReplacementStillQueued()
+        }
+
+    /** The page moved on and a draft waits, so there is nowhere to keep the change but the page as it is now. */
+    @Test
+    fun anAttachmentRepointed_withAnEarlierDraftWaiting_isWrittenToTheNewerVersion() =
+        runTest {
+            env.seedPage(id = 12, bodyMd = "![a](photo.jpg)", bodyEtag = "B", draftBodyMd = "earlier draft")
+            env.db.editQueueDao().upsert(EditQueueEntity(12, "B", "earlier draft", 1, "CONFLICTED"))
+            dispatcher
+                .on(".md", OcsResponses.webDav(412), OcsResponses.webDav(204, etag = "\"D\""), method = "PUT")
+                .on(".md", OcsResponses.webDav(200, etag = "\"C\"").setBody("New intro\n\n![a](photo.jpg)"), method = "GET")
+
+            val outcome = env.pageRepository.retargetAttachmentRef(12, "photo.jpg", "photo-1.jpg")
+
+            assertEquals(SaveOutcome.Saved, outcome)
+            assertEquals(listOf("\"B\"", "\"C\""), dispatcher.requestsWithMethod("PUT").map { it.getHeader("If-Match") })
+            assertEquals(
+                "New intro\n\n![a](photo-1.jpg)",
+                env.db
+                    .pageDao()
+                    .getById(12)
+                    ?.bodyMd,
+            )
+            assertEarlierDraftStillWaits()
+        }
+
+    /** The editor's own draft is what its next save carries on from, so that one may take its place. */
+    @Test
+    fun aSaveOfflineAfterItsOwnConflict_replacesTheDraftItLeft() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            dispatcher
+                .on(".md", OcsResponses.webDav(304), OcsResponses.webDav(200, etag = "\"B\"").setBody("B's text"), method = "GET")
+                .on(".md", OcsResponses.webDav(412), method = "PUT")
+            val editor = editorEditing("A's text", "A", "my edit of A")
+            editor.saveAndWait()
+            env.server.shutdown()
+
+            editor.onBodyChanged("my edit of A, and more")
+            val again = editor.saveAndWait()
+
+            assertEquals(null, again.saveError)
+            assertTrue("kept, as it says", again.saveNotice != null)
+            assertEquals(
+                "my edit of A, and more",
+                env.db
+                    .pageDao()
+                    .getById(12)
+                    ?.draftBodyMd,
+            )
+            assertEquals(
+                "my edit of A, and more",
+                env.db
+                    .editQueueDao()
+                    .forPage(12)
+                    ?.newBodyMd,
+            )
+        }
+
+    /** Queued, then set aside as a conflict by the flush while the editor stayed open. */
+    @Test
+    fun aSaveCarryingOnFromAQueuedEditSinceConflicted_replacesItsDraft() =
+        runTest {
+            env.seedPage(id = 12, bodyMd = "B's text", bodyEtag = "B", draftBodyMd = "queued edit")
+            env.db.editQueueDao().upsert(EditQueueEntity(12, "A", "queued edit", 1, "CONFLICTED"))
+            dispatcher.on(".md", OcsResponses.webDav(200, etag = "\"B\"").setBody("B's text"), method = "GET")
+
+            val outcome = env.pageRepository.saveBody(12, "queued edit, and more", basedOn = DraftBase.of("queued edit", null))
+
+            assertEquals(SaveOutcome.Conflict, outcome)
+            assertTrue(dispatcher.requestsWithMethod("PUT").isEmpty())
+            assertEquals(
+                "queued edit, and more",
+                env.db
+                    .pageDao()
+                    .getById(12)
+                    ?.draftBodyMd,
+            )
+        }
+
+    /** "Replace page", chosen offline: the draft is on its way to the server, so edits on top still queue. */
+    @Test
+    fun anOfflineSaveOnTopOfAQueuedReplacement_isQueued() =
+        runTest {
+            env.seedPage(id = 12, bodyMd = "B's text", bodyEtag = "B", draftBodyMd = "earlier draft")
+            env.db.editQueueDao().upsert(EditQueueEntity(12, null, "earlier draft", 1, "PENDING", forceWrite = true))
+            env.server.shutdown()
+
+            val outcome = env.pageRepository.saveBody(12, "earlier draft, edited", basedOn = DraftBase.of("earlier draft", null))
+
+            assertEquals(SaveOutcome.Queued, outcome)
+            val row = env.db.editQueueDao().forPage(12)
+            assertEquals("earlier draft, edited", row?.newBodyMd)
+            assertEquals(true, row?.forceWrite)
         }
 }

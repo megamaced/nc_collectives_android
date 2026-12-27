@@ -1,15 +1,20 @@
 package com.megamaced.nccollectives.ui.screen.page
 
 import androidx.lifecycle.SavedStateHandle
+import com.megamaced.nccollectives.R
 import com.megamaced.nccollectives.data.api.ApiResult
+import com.megamaced.nccollectives.data.api.AppFailure
+import com.megamaced.nccollectives.data.api.Failure
 import com.megamaced.nccollectives.domain.model.DraftBase
 import com.megamaced.nccollectives.domain.model.Page
 import com.megamaced.nccollectives.domain.model.SaveOutcome
 import com.megamaced.nccollectives.domain.repository.AttachmentRepository
 import com.megamaced.nccollectives.domain.repository.PageRepository
 import com.megamaced.nccollectives.ui.navigation.Destination
+import com.megamaced.nccollectives.util.uiText
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -81,7 +86,7 @@ class PageEditDraftBaseTest {
         }
 
     @Test
-    fun onceASaveLands_theNextIsAgainstTheCache() =
+    fun onceASaveLands_theNextIsAgainstTheTextItSent() =
         runTest(dispatcher) {
             cachedAs("A's text", "A")
             coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(false)
@@ -95,7 +100,7 @@ class PageEditDraftBaseTest {
             advanceUntilIdle()
 
             coVerify { repository.saveBody(PAGE_ID, "first", DraftBase.of("A's text", "A")) }
-            coVerify { repository.saveBody(PAGE_ID, "second", null) }
+            coVerify { repository.saveBody(PAGE_ID, "second", DraftBase.of("first", null)) }
         }
 
     @Test
@@ -197,7 +202,7 @@ class PageEditDraftBaseTest {
         }
 
     @Test
-    fun afterAConflict_saveStaysEnabled_andIsTriedAgainAgainstTheSameBase() =
+    fun afterAConflict_saveStaysEnabled_andIsTriedAgainAgainstTheSameBase_mayReplaceItsDraft() =
         runTest(dispatcher) {
             cachedAs("A's text", "A")
             coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(false)
@@ -212,7 +217,11 @@ class PageEditDraftBaseTest {
             coEvery { repository.saveBody(any(), any(), any()) } returns SaveOutcome.Saved
             editor.save()
             advanceUntilIdle()
-            coVerify(exactly = 2) { repository.saveBody(PAGE_ID, "my edit of A", DraftBase.of("A's text", "A")) }
+            val base = DraftBase.of("A's text", "A")
+            coVerifyOrder {
+                repository.saveBody(PAGE_ID, "my edit of A", base)
+                repository.saveBody(PAGE_ID, "my edit of A", base.copy(keptDraftDigest = DraftBase.digestOf("my edit of A")))
+            }
         }
 
     @Test
@@ -232,12 +241,15 @@ class PageEditDraftBaseTest {
             editor.save()
             advanceUntilIdle()
 
-            coVerify { repository.saveBody(PAGE_ID, "second", null) }
-            coVerify { repository.saveBody(PAGE_ID, "second", DraftBase.of("first", null)) }
+            val base = DraftBase.of("first", null)
+            coVerifyOrder {
+                repository.saveBody(PAGE_ID, "second", base)
+                repository.saveBody(PAGE_ID, "second", base.copy(keptDraftDigest = DraftBase.digestOf("second")))
+            }
         }
 
     @Test
-    fun textTypedWhileASaveIsOut_isNotMarkedSaved() =
+    fun textTypedWhileASaveIsOut_keepsTheEditorOpen_unsaved() =
         runTest(dispatcher) {
             cachedAs("A's text", "A")
             coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(false)
@@ -251,6 +263,71 @@ class PageEditDraftBaseTest {
             editor.save()
             advanceUntilIdle()
 
+            assertTrue(editor.hasUnsavedChanges.value)
+            assertFalse("closing would lose it", editor.uiState.value.saveSucceeded)
+            assertFalse(editor.uiState.value.isSaving)
+
+            // Saved in turn, on top of the text already stored, it closes.
+            coEvery { repository.saveBody(any(), any(), any()) } returns SaveOutcome.Saved
+            editor.save()
+            advanceUntilIdle()
+            coVerify { repository.saveBody(PAGE_ID, "sent, and more", DraftBase.of("sent", null)) }
+            assertTrue(editor.uiState.value.saveSucceeded)
+        }
+
+    @Test
+    fun aSaveThatConflicted_whileMoreWasTyped_saysSo_andKeepsTheEditorOpen() =
+        runTest(dispatcher) {
+            cachedAs("A's text", "A")
+            coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(false)
+            val editor = editorFor()
+            advanceUntilIdle()
+            editor.onBodyChanged("sent")
+            coEvery { repository.saveBody(any(), any(), any()) } coAnswers {
+                editor.onBodyChanged("sent, and more")
+                SaveOutcome.Conflict
+            }
+            editor.save()
+            advanceUntilIdle()
+
+            assertNotNull(editor.uiState.value.saveNotice)
+            assertFalse(editor.uiState.value.saveSucceeded)
+        }
+
+    @Test
+    fun keepEditing_whileASaveIsOut_keepsTheEditorOpen() =
+        runTest(dispatcher) {
+            cachedAs("A's text", "A")
+            coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(false)
+            val editor = editorFor()
+            advanceUntilIdle()
+            editor.onBodyChanged("sent")
+            coEvery { repository.saveBody(any(), any(), any()) } coAnswers {
+                editor.keepEditing()
+                SaveOutcome.Saved
+            }
+            editor.save()
+            advanceUntilIdle()
+
+            assertFalse(editor.uiState.value.saveSucceeded)
+            assertFalse("it is all stored", editor.hasUnsavedChanges.value)
+        }
+
+    @Test
+    fun aSaveRefusedForAWaitingDraft_keepsTheEditorOpen_andSaysWhy() =
+        runTest(dispatcher) {
+            cachedAs("A's text", "A")
+            coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(false)
+            coEvery { repository.saveBody(any(), any(), any()) } returns SaveOutcome.Error(Failure.App(AppFailure.DraftWaiting))
+            val editor = editorFor()
+            advanceUntilIdle()
+            editor.onBodyChanged("my edit of A")
+            editor.save()
+            advanceUntilIdle()
+
+            assertEquals(uiText(R.string.edit_draft_waiting), editor.uiState.value.saveError)
+            assertNull("not reported as kept", editor.uiState.value.saveNotice)
+            assertFalse(editor.uiState.value.saveSucceeded)
             assertTrue(editor.hasUnsavedChanges.value)
         }
 
@@ -280,11 +357,12 @@ class PageEditDraftBaseTest {
             assertTrue(editor.canSave.value)
             editor.save()
             advanceUntilIdle()
-            coVerify(exactly = 2) { repository.saveBody(PAGE_ID, "my edit of A", DraftBase.of("A's text", "A")) }
+            val base = DraftBase.of("A's text", "A").copy(keptDraftDigest = DraftBase.digestOf("my edit of A"))
+            coVerify { repository.saveBody(PAGE_ID, "my edit of A", base) }
         }
 
     @Test
-    fun aDraftRestoredAfterItsSaveLanded_isShown_butNeverSavedAgainstTheVersionLoadedNow() =
+    fun aDraftRestoredAfterItsSaveLanded_isShown_andSavedAgainstThatSavesText() =
         runTest(dispatcher) {
             cachedAs("A's text", "A")
             coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(false)
@@ -296,12 +374,36 @@ class PageEditDraftBaseTest {
             advanceUntilIdle()
 
             // The process dies after the save landed, before the editor
-            // closed: the draft is kept, its base spent. Coming back loads
-            // version B.
+            // closed. Coming back loads version B; what is typed next still
+            // carries on from the text saved.
             val restored = SavedStateHandle(before.keys().associateWith { before.get<Any?>(it) })
             cachedAs("B's text", "B")
             coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(true)
             val editor = editorFor(restored)
+            advanceUntilIdle()
+
+            assertEquals("the draft is still shown", "my edit of A", editor.draftBody.value)
+            assertFalse("it is stored", editor.hasUnsavedChanges.value)
+            editor.onBodyChanged("my edit of A, and more")
+            editor.save()
+            advanceUntilIdle()
+            coVerify { repository.saveBody(PAGE_ID, "my edit of A, and more", DraftBase.of("my edit of A", null)) }
+        }
+
+    @Test
+    fun aDraftRestoredWithoutABase_isShown_butNeverSavedAgainstTheVersionLoadedNow() =
+        runTest(dispatcher) {
+            cachedAs("B's text", "B")
+            coEvery { repository.refreshBodyIfChanged(PAGE_ID) } returns ApiResult.Success(true)
+            val editor = editorFor(
+                SavedStateHandle(
+                    mapOf(
+                        Destination.PageEdit.ARG_PAGE_ID to PAGE_ID,
+                        "pageEdit.draftBody" to "my edit of A",
+                        "pageEdit.seeded" to true,
+                    ),
+                ),
+            )
             advanceUntilIdle()
 
             assertEquals("the draft is still shown", "my edit of A", editor.draftBody.value)
@@ -311,7 +413,7 @@ class PageEditDraftBaseTest {
             assertTrue("closing would lose it", editor.hasUnsavedChanges.value)
             editor.save()
             advanceUntilIdle()
-            coVerify(exactly = 1) { repository.saveBody(any(), any(), any()) }
+            coVerify(exactly = 0) { repository.saveBody(any(), any(), any()) }
         }
 
     @Test

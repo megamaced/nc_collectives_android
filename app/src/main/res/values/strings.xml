@@ -19,6 +19,8 @@
     <string name="error_not_on_device">That isn\'t on this device yet. Refresh and try again.</string>
     <!-- The user switched to another Nextcloud account while this was being saved. -->
     <string name="error_account_changed">The account changed before this could be saved.</string>
+    <!-- Saving to a page failed because an earlier version of the user's own edits is still waiting there as a draft, with buttons to replace the page with it or discard it. -->
+    <string name="error_draft_waiting">An earlier draft is waiting on that page. Resolve it there, then try again.</string>
     <string name="error_attachment_not_found">That attachment is no longer on the server.</string>
     <string name="error_attachment_being_deleted">That attachment is being deleted.</string>
     <!-- A photo or file the user picked to upload was removed from the phone before it was sent. -->
@@ -262,6 +264,8 @@
     <string name="edit_body_not_loaded">Couldn\'t load this page\'s text. Try again.</string>
     <!-- Above a draft kept after the app was closed, when the page version it was written from is unknown. Save is disabled. -->
     <string name="edit_draft_without_base">This draft can\'t be saved: the page version it was written from is unknown. Copy what you need from it.</string>
+    <!-- The text in the editor couldn't be saved, and is only in the editor: an earlier version of the user's own edits is still waiting on the page as a draft. -->
+    <string name="edit_draft_waiting">Not saved: an earlier draft is waiting on this page. Copy your text, then replace or discard that draft first.</string>
     <string name="edit_saved_as_draft">Page changed on the server. Your edits were saved as a draft you can resolve on the page.</string>
     <string name="web_editor_open_failed">Couldn\'t open the collaborative editor</string>
     <!-- The server's HTTPS certificate couldn't be checked, so the collaborative editor wasn't loaded. -->

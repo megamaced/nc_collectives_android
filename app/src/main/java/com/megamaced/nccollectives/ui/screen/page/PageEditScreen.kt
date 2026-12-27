@@ -55,13 +55,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -76,7 +74,6 @@ import com.megamaced.nccollectives.ui.components.LoadingState
 import com.megamaced.nccollectives.ui.components.MarkdownView
 import com.megamaced.nccollectives.ui.components.SnackbarStatusEffect
 import com.megamaced.nccollectives.ui.theme.LocalTextScale
-import com.megamaced.nccollectives.util.resolve
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -142,23 +139,19 @@ internal fun PageEditScreen(
         viewModel.onBodyChanged(next.text)
     }
 
-    val resources by rememberUpdatedState(LocalResources.current)
-    LaunchedEffect(ui.saveSucceeded) {
-        if (!ui.saveSucceeded) return@LaunchedEffect
-        // B-79: the conflict outcome still counts as saved (the edit is kept
-        // as a draft on the page) but the user has to be told, and this
-        // screen's snackbar host dies with the screen — so hold the close
-        // until the notice has actually been on screen.
-        ui.saveNotice?.let { notice ->
-            snackbarHostState.showSnackbar(notice.resolve(resources), duration = SnackbarDuration.Long)
-        }
-        onClose()
+    // Long: both say what became of the user's text, and what to do about it.
+    SnackbarStatusEffect(ui.saveNotice, snackbarHostState, viewModel::noticeShown, SnackbarDuration.Long)
+    SnackbarStatusEffect(ui.saveError, snackbarHostState, viewModel::dismissError, SnackbarDuration.Long)
+
+    // B-79: a conflict's notice has to be seen, and this screen's snackbar
+    // host dies with the screen, so the close waits until it has been.
+    LaunchedEffect(ui.saveSucceeded, ui.saveNotice) {
+        if (ui.saveSucceeded && ui.saveNotice == null) onClose()
     }
 
-    SnackbarStatusEffect(ui.saveError, snackbarHostState, viewModel::dismissError)
-
     val tryClose: () -> Unit = {
-        if (hasUnsavedChanges) showDiscardPrompt = true else onClose()
+        // Already stored and about to close: nothing to ask about.
+        if (hasUnsavedChanges && !ui.saveSucceeded) showDiscardPrompt = true else onClose()
     }
 
     BackHandler(enabled = true, onBack = tryClose)
@@ -215,8 +208,12 @@ internal fun PageEditScreen(
     }
 
     if (showDiscardPrompt) {
+        val keepEditing = {
+            showDiscardPrompt = false
+            viewModel.keepEditing()
+        }
         AlertDialog(
-            onDismissRequest = { showDiscardPrompt = false },
+            onDismissRequest = keepEditing,
             title = { Text(stringResource(R.string.edit_discard_title)) },
             text = { Text(stringResource(R.string.edit_discard_message)) },
             confirmButton = {
@@ -226,7 +223,7 @@ internal fun PageEditScreen(
                 }) { Text(stringResource(R.string.action_discard)) }
             },
             dismissButton = {
-                TextButton(onClick = { showDiscardPrompt = false }) { Text(stringResource(R.string.edit_keep_editing)) }
+                TextButton(onClick = keepEditing) { Text(stringResource(R.string.edit_keep_editing)) }
             },
         )
     }

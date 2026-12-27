@@ -85,6 +85,15 @@ interface EditQueueDao {
         status: String,
     )
 
+    /**
+     * Give a claimed row back for a later attempt. Only while it is still
+     * claimed: a foreground save can set the page's edit aside as a conflict
+     * while the attempt is out, and re-arming that row would send a draft the
+     * user hasn't decided on over the version it conflicts with.
+     */
+    @Query("UPDATE edit_queue SET status = 'PENDING' WHERE pageId = :pageId AND status = 'IN_FLIGHT'")
+    suspend fun releaseClaim(pageId: Long)
+
     @Query("DELETE FROM edit_queue WHERE pageId = :pageId")
     suspend fun deleteForPage(pageId: Long)
 

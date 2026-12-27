@@ -306,6 +306,117 @@ class EditFlushWorkerIntegrationTest {
             assertTrue(dispatcher.requestsWithMethod("PUT").isEmpty())
         }
 
+    /** A foreground save that found "B's text" on the server and kept "newer edit" as a draft beside it. */
+    private fun conflictInTheForeground(pageId: Long) =
+        runBlocking {
+            env.db.pageDao().updateBody(pageId, "B's text", "etag-B", null, 0)
+            env.db.pageDao().updateDraft(pageId, "newer edit")
+            env.db.editQueueDao().upsert(queued(pageId = pageId, body = "newer edit", baseEtag = "etag-B").copy(status = "CONFLICTED"))
+        }
+
+    private suspend fun assertForegroundConflictStands(pageId: Long) {
+        val page = env.db.pageDao().getById(pageId)
+        assertEquals("newer edit", page?.draftBodyMd)
+        assertEquals("B's text", page?.bodyMd)
+        val row = env.db.editQueueDao().forPage(pageId)
+        assertEquals("CONFLICTED", row?.status)
+        assertEquals("newer edit", row?.newBodyMd)
+    }
+
+    @Test
+    fun aFailureAnsweredAfterAForegroundConflict_doesNotSendTheDraftOverTheNewerVersion() =
+        runTest {
+            env.seedPage(id = 12, bodyMd = "server body", bodyEtag = "etag-1")
+            env.db.editQueueDao().upsert(queued(pageId = 12, body = "my offline edit", baseEtag = "etag-1"))
+            dispatcher
+                .on(".md", serverBody("server body", "etag-1"), serverBody("B's text", "etag-B"), method = "GET")
+                .on(".md", OcsResponses.webDav(503), OcsResponses.webDav(204, etag = "\"etag-C\""), method = "PUT")
+                .whileInFlight(".md") { if (it.method == "PUT") conflictInTheForeground(12) }
+
+            worker().doWork()
+            assertForegroundConflictStands(12)
+
+            // Nor does the next run, which would find the ETag matching.
+            worker().doWork()
+            assertEquals("the draft was never sent", 1, dispatcher.requestsWithMethod("PUT").size)
+            assertForegroundConflictStands(12)
+        }
+
+    @Test
+    fun aSuccessAnsweredAfterAForegroundConflict_leavesItsDraftToTheUser() =
+        runTest {
+            env.seedPage(id = 12, bodyMd = "server body", bodyEtag = "etag-1")
+            env.db.editQueueDao().upsert(queued(pageId = 12, body = "my offline edit", baseEtag = "etag-1"))
+            dispatcher
+                .on(".md", serverBody("server body", "etag-1"), method = "GET")
+                .on(".md", OcsResponses.webDav(204, etag = "\"etag-2\""), method = "PUT")
+                .whileInFlight(".md") { if (it.method == "PUT") conflictInTheForeground(12) }
+
+            val result = worker().doWork()
+
+            assertTrue("settled, was $result", result is ListenableWorker.Result.Success)
+            assertForegroundConflictStands(12)
+        }
+
+    @Test
+    fun aRowSetAsideWhileTheOnesBeforeItWereSent_isNotSent() =
+        runTest {
+            env.seedPage(id = 12, title = "First", bodyMd = "a", bodyEtag = "etag-1")
+            env.seedPage(id = 13, title = "Second", bodyMd = "b", bodyEtag = "etag-1")
+            env.db.editQueueDao().upsert(queued(pageId = 12, body = "first", baseEtag = "etag-1").copy(queuedAt = 1))
+            env.db.editQueueDao().upsert(queued(pageId = 13, body = "second", baseEtag = "etag-1").copy(queuedAt = 2))
+            dispatcher
+                .on(".md", serverBody("whatever", "etag-1"), method = "GET")
+                .on(".md", OcsResponses.webDav(204, etag = "\"etag-2\""), method = "PUT")
+                .whileInFlight("First.md") { if (it.method == "PUT") conflictInTheForeground(13) }
+
+            worker().doWork()
+
+            assertEquals(1, dispatcher.requestsWithMethod("PUT").size)
+            assertTrue(dispatcher.requestsTo("Second.md").isEmpty())
+            assertForegroundConflictStands(13)
+        }
+
+    @Test
+    fun aConflictAnsweredAfterANewerSaveSettledTheRow_leavesNoDraft() =
+        runTest {
+            env.seedPage(id = 12, bodyMd = "server body", bodyEtag = "etag-1")
+            env.db.editQueueDao().upsert(queued(pageId = 12, body = "my offline edit", baseEtag = "etag-1"))
+            dispatcher
+                .on(".md", serverBody("server body", "etag-1"), method = "GET")
+                .on(".md", OcsResponses.webDav(412), method = "PUT")
+                .whileInFlight(".md") { if (it.method == "PUT") runBlocking { env.db.editQueueDao().deleteForPage(12) } }
+
+            worker().doWork()
+
+            assertNull(
+                env.db
+                    .pageDao()
+                    .getById(12)
+                    ?.draftBodyMd,
+            )
+        }
+
+    @Test
+    fun aRefusedReplacement_offersTheEditsMadeOnTopOfIt() =
+        runTest {
+            env.seedPage(id = 12, bodyMd = "server body", bodyEtag = "etag-1", draftBodyMd = "my draft")
+            env.db.editQueueDao().upsert(
+                queued(pageId = 12, body = "my draft, edited", baseEtag = null).copy(forceWrite = true),
+            )
+            dispatcher.on(".md", OcsResponses.webDav(412), method = "PUT")
+
+            worker().doWork()
+
+            assertEquals(
+                "my draft, edited",
+                env.db
+                    .pageDao()
+                    .getById(12)
+                    ?.draftBodyMd,
+            )
+        }
+
     @Test
     fun anEmptyQueue_doesNothingAtAll() =
         runTest {

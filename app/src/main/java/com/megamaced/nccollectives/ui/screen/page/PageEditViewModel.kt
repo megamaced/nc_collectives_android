@@ -5,6 +5,8 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.megamaced.nccollectives.R
+import com.megamaced.nccollectives.data.api.AppFailure
+import com.megamaced.nccollectives.data.api.Failure
 import com.megamaced.nccollectives.data.api.userMessage
 import com.megamaced.nccollectives.domain.model.DraftBase
 import com.megamaced.nccollectives.domain.model.SaveOutcome
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -30,16 +33,15 @@ data class PageEditUiState(
     val isLoadingBody: Boolean = false,
     val isSaving: Boolean = false,
     val saveError: UiText? = null,
+    /**
+     * The text in the editor is stored, so the editor should close, once
+     * [saveNotice] has been seen. Withdrawn when the user carries on editing.
+     */
     val saveSucceeded: Boolean = false,
     /**
      * Message that has to be seen *before* the editor closes — currently
-     * only the conflict-became-a-draft case.
-     *
-     * B-79: this used to travel in [saveError] alongside `saveSucceeded =
-     * true`, and the `saveSucceeded` effect (declared first) called
-     * `onClose()` before the snackbar effect ever ran, so the one message
-     * the user actually needed was the one message they never saw. The
-     * screen now holds the close until this has been shown.
+     * only the conflict-became-a-draft case. The screen holds the close
+     * until [PageEditViewModel.noticeShown] clears it (B-79).
      */
     val saveNotice: UiText? = null,
     /**
@@ -75,16 +77,6 @@ class PageEditViewModel
         val imageBaseUrl: StateFlow<String?> = _imageBaseUrl.asStateFlow()
 
         /**
-         * The text a save in this session landed with, as saved or queued:
-         * the cache or the queue now holds that version, so the buffer is
-         * saved against it. The text sent, not the buffer as it is when the
-         * answer comes back. Not kept across process death, so a draft
-         * restored without a base is never paired with whatever the cache
-         * holds by then. Declared ahead of `init`, as everything it reads is.
-         */
-        private val landed = MutableStateFlow<String?>(null)
-
-        /**
          * The editor's live text — the authoritative copy of what the user
          * has typed.
          *
@@ -107,14 +99,14 @@ class PageEditViewModel
         private val baseDigest: StateFlow<String?> = savedStateHandle.getStateFlow<String?>(KEY_BASE_DIGEST, null)
 
         /**
-         * Whether the buffer has something to be saved against: the base it
-         * was seeded from (a body as loaded or cached, "" included, or a
-         * draft restored with its base), or a save that landed in this
-         * session. Without either, a save would pair the buffer with a
-         * version it never saw.
+         * Whether the buffer has something to be saved against: a body as
+         * loaded or cached, "" included, a draft restored with its base, or
+         * the text of a save that landed. Without one, a save would pair the
+         * buffer with a version it never saw.
          */
         val canSave: StateFlow<Boolean> =
-            combine(baseDigest, landed) { base, saved -> base != null || saved != null }
+            baseDigest
+                .map { it != null }
                 .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
         /**
@@ -123,17 +115,13 @@ class PageEditViewModel
          * keeps even when the cache has no body to compare with.
          */
         val hasUnsavedChanges: StateFlow<Boolean> =
-            combine(draftBody, baseDigest, landed, savedStateHandle.getStateFlow(KEY_SEEDED, false)) { draft, base, saved, seeded ->
-                when {
-                    base != null -> DraftBase.digestOf(draft) != base
-
-                    saved != null -> draft != saved
-
-                    // Filled, with nothing to save it against: the text is
-                    // only here.
-                    else -> seeded
-                }
+            combine(draftBody, baseDigest, savedStateHandle.getStateFlow(KEY_SEEDED, false)) { draft, base, seeded ->
+                // Filled, with nothing to save it against: the text is only here.
+                if (base == null) seeded else DraftBase.digestOf(draft) != base
             }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+        /** Whether the save under way should close the editor; see [keepEditing]. */
+        private var closeAfterSave = true
 
         init {
             // Its own coroutine, so loading the body never waits on it. A
@@ -178,8 +166,7 @@ class PageEditViewModel
                 // moved the page while it was out) leave nothing to edit.
                 // A draft kept across a restart is never re-seeded, so it is
                 // saveable only with the base it was written from; one
-                // without (its save had landed, and the process died before
-                // the editor closed) is shown, not saved.
+                // without is shown, not saved.
                 val hasBase = savedStateHandle.get<String>(KEY_BASE_DIGEST) != null
                 val withoutBase = !hasBase && savedStateHandle.get<Boolean>(KEY_SEEDED) == true
                 _uiState.update {
@@ -248,12 +235,22 @@ class PageEditViewModel
             // the body fetch is still in flight it must not overwrite what the
             // user has already put in.
             savedStateHandle[KEY_SEEDED] = true
+            // Text typed after a save was sent isn't in what it stored, so
+            // closing on that save would lose it.
+            if (body != draftBody.value) keepEditing()
             savedStateHandle[KEY_DRAFT] = body
         }
 
+        /** The user is carrying on: a save on its way, or just stored, no longer closes the editor. */
+        fun keepEditing() {
+            closeAfterSave = false
+            _uiState.update { it.copy(saveSucceeded = false) }
+        }
+
         fun save() {
-            if (_uiState.value.isSaving || !hasSaveBase()) return
-            _uiState.update { it.copy(isSaving = true, saveError = null, saveNotice = null) }
+            if (_uiState.value.isSaving || savedStateHandle.get<String>(KEY_BASE_DIGEST) == null) return
+            closeAfterSave = true
+            _uiState.update { it.copy(isSaving = true, saveError = null, saveNotice = null, saveSucceeded = false) }
             viewModelScope.launch {
                 // The draft is the single source of truth — the screen no
                 // longer passes a copy of the text in, so there is nothing to
@@ -265,18 +262,19 @@ class PageEditViewModel
                 // it was filled with sent and overtaken — and saving against
                 // that one would overwrite it.
                 val base = savedStateHandle.get<String>(KEY_BASE_DIGEST)?.let {
-                    DraftBase(savedStateHandle.get<String>(KEY_BASE_ETAG), it)
+                    DraftBase(savedStateHandle.get<String>(KEY_BASE_ETAG), it, savedStateHandle.get<String>(KEY_KEPT_DRAFT))
                 }
                 val sent = draftBody.value
-                val sentAfter = landed.value
                 val outcome = repository.saveBody(pageId, sent, base)
                 when (outcome) {
-                    // The cache or the queue now holds the text sent, which
-                    // the next save is written against.
+                    // The text sent is what the buffer now carries on from.
+                    // The repository finds the version holding it, in the
+                    // cache or the queue; when neither does any more, someone
+                    // else's has replaced it, and that is a conflict.
                     SaveOutcome.Saved, SaveOutcome.Queued -> {
                         savedStateHandle[KEY_BASE_ETAG] = null
-                        savedStateHandle[KEY_BASE_DIGEST] = null
-                        landed.value = sent
+                        savedStateHandle[KEY_BASE_DIGEST] = DraftBase.digestOf(sent)
+                        savedStateHandle[KEY_KEPT_DRAFT] = null
                     }
 
                     // The buffer is still written from the version it was
@@ -284,14 +282,9 @@ class PageEditViewModel
                     // be tried again: the repository writes it only while
                     // the page still holds that text (a 412 that was only
                     // the server rewriting its ETag), and reports a conflict
-                    // again otherwise. A save written after an earlier one
-                    // landed was sent against that one's text.
+                    // again otherwise.
                     SaveOutcome.Conflict -> {
-                        if (base == null && sentAfter != null) {
-                            savedStateHandle[KEY_BASE_ETAG] = null
-                            savedStateHandle[KEY_BASE_DIGEST] = DraftBase.digestOf(sentAfter)
-                            landed.value = null
-                        }
+                        savedStateHandle[KEY_KEPT_DRAFT] = DraftBase.digestOf(sent)
                     }
 
                     is SaveOutcome.Error -> {
@@ -301,26 +294,34 @@ class PageEditViewModel
                 _uiState.update {
                     when (outcome) {
                         SaveOutcome.Saved, SaveOutcome.Queued -> {
-                            it.copy(isSaving = false, saveSucceeded = true)
+                            it.copy(isSaving = false, saveSucceeded = closeAfterSave)
                         }
 
                         SaveOutcome.Conflict -> {
                             it.copy(
                                 isSaving = false,
                                 saveNotice = uiText(R.string.edit_saved_as_draft),
-                                saveSucceeded = true,
+                                saveSucceeded = closeAfterSave,
                             )
                         }
 
                         is SaveOutcome.Error -> {
-                            it.copy(isSaving = false, saveError = outcome.message)
+                            // The text is only here, and resolving the draft
+                            // means leaving, so say to copy it first.
+                            val draftWaiting = outcome.failure == Failure.App(AppFailure.DraftWaiting)
+                            it.copy(
+                                isSaving = false,
+                                saveError = if (draftWaiting) uiText(R.string.edit_draft_waiting) else outcome.message,
+                            )
                         }
                     }
                 }
             }
         }
 
-        private fun hasSaveBase(): Boolean = savedStateHandle.get<String>(KEY_BASE_DIGEST) != null || landed.value != null
+        fun noticeShown() {
+            _uiState.update { it.copy(saveNotice = null) }
+        }
 
         fun dismissError() {
             _uiState.update { it.copy(saveError = null) }
@@ -337,10 +338,13 @@ class PageEditViewModel
              * What [KEY_DRAFT] was seeded from — the [DraftBase] — kept beside
              * it so it survives what the draft survives: the ETag of the
              * server version, null when the text was a queued edit or the
-             * version is unknown, and a digest of the text. Both null once a
-             * save has landed and the cache holds the draft's own version.
+             * version is unknown, and a digest of the text. Once a save has
+             * landed, the text it sent, with no ETag.
              */
             const val KEY_BASE_ETAG = "pageEdit.baseEtag"
             const val KEY_BASE_DIGEST = "pageEdit.baseDigest"
+
+            /** [DraftBase.keptDraftDigest]: the draft this editor's last save left on the page, if it conflicted. */
+            const val KEY_KEPT_DRAFT = "pageEdit.keptDraftDigest"
         }
     }

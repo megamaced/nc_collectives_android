@@ -1,5 +1,6 @@
 package com.megamaced.nccollectives.ui.components
 
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,11 +28,12 @@ fun SnackbarStatusEffect(
     message: UiText?,
     host: SnackbarHostState,
     onConsumed: () -> Unit,
+    duration: SnackbarDuration = SnackbarDuration.Short,
 ) {
     val resources by rememberUpdatedState(LocalResources.current)
     LaunchedEffect(message) {
         if (message == null) return@LaunchedEffect
-        host.showSnackbar(message.resolve(resources))
+        host.showSnackbar(message.resolve(resources), duration = duration)
         onConsumed()
     }
 }

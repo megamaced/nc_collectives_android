@@ -72,7 +72,7 @@ class EditFlushWorker
             if (entries.isEmpty()) return Result.success()
 
             var retry = false
-            for (entry in entries) {
+            for (listed in entries) {
                 // Issue #30: claiming the row is also what spends one of its
                 // own attempts. `attemptsSoFar` is what the classifier below
                 // is given, in place of this worker's `runAttemptCount`.
@@ -82,7 +82,17 @@ class EditFlushWorker
                 // account's and go with its cache: the run is abandoned,
                 // not retried, and writes nothing more — a row under the
                 // same page id is now the next account's.
-                if (!underRun(generation) { editQueueDao.markInFlight(entry.pageId) }) return Result.success()
+                //
+                // The row is read again as it is claimed: while the rows
+                // before it were sent, a save can have replaced it, settled
+                // it, or set it aside as a conflict for the user to resolve.
+                var claimed: EditQueueEntity? = null
+                val current = underRun(generation) {
+                    claimed = editQueueDao.forPage(listed.pageId)?.takeIf { it.status != "CONFLICTED" }
+                    if (claimed != null) editQueueDao.markInFlight(listed.pageId)
+                }
+                if (!current) return Result.success()
+                val entry = claimed ?: continue
                 val attemptsSoFar = entry.attempts + 1
                 val page = pageDao.getById(entry.pageId)
                 if (page == null) {
@@ -130,7 +140,7 @@ class EditFlushWorker
                         }
 
                         ApiResult.Unauthorised -> {
-                            underRun(generation) { editQueueDao.setStatus(entry.pageId, "PENDING") }
+                            underRun(generation) { editQueueDao.releaseClaim(entry.pageId) }
                             return Result.success() // SessionManager surfaces re-auth
                         }
 
@@ -166,14 +176,15 @@ class EditFlushWorker
                         // Server moved on. Server wins; keep the user's
                         // body as a draft and flag the row.
                         val parked = underRun(generation) {
-                            pageDao.updateBody(
-                                entry.pageId,
-                                currentServer.data.markdown,
-                                currentEtag,
-                                currentServer.data.lastModified ?: BODY_TIMESTAMP_UNAVAILABLE,
-                                System.currentTimeMillis(),
-                            )
-                            parkAsConflictWrites(entry)
+                            if (parkAsConflictWrites(entry.pageId)) {
+                                pageDao.updateBody(
+                                    entry.pageId,
+                                    currentServer.data.markdown,
+                                    currentEtag,
+                                    currentServer.data.lastModified ?: BODY_TIMESTAMP_UNAVAILABLE,
+                                    System.currentTimeMillis(),
+                                )
+                            }
                         }
                         if (!parked) return Result.success()
                         Timber.i("Edit on page %d conflicted; kept local draft", entry.pageId)
@@ -240,6 +251,14 @@ class EditFlushWorker
                             Timber.i("Account changed mid-flush; not recording the write for page %d", entry.pageId)
                             return@withTransaction FlushRowOutcome.Abandoned
                         }
+                        val current = editQueueDao.forPage(entry.pageId)
+                        if (current?.status == "CONFLICTED") {
+                            // A foreground save conflicted while the PUT was
+                            // out, and read the page itself. Its draft is the
+                            // user's to resolve, not this run's to clear or
+                            // send on.
+                            return@withTransaction FlushRowOutcome.Settled
+                        }
                         // The user's own text: the server doesn't say what
                         // mtime it gave the write, so the version is unknown.
                         pageDao.updateBody(
@@ -251,7 +270,7 @@ class EditFlushWorker
                         )
                         pageDao.updateDraft(entry.pageId, null)
                         val survivor = settledQueueRow(
-                            current = editQueueDao.forPage(entry.pageId),
+                            current = current,
                             flushedBody = entry.newBodyMd,
                             newEtag = result.data,
                         )
@@ -269,17 +288,11 @@ class EditFlushWorker
 
                 ApiResult.Conflict -> {
                     // B-46: even a force-write can race against another
-                    // writer; rather than overwriting the user's draft
-                    // (which `replaceWithDraft` may have just refreshed),
-                    // surface the conflict. The user resolves via the
-                    // banner; the queue row is left as CONFLICTED.
-                    val recorded = underRun(generation) {
-                        if (entry.forceWrite) {
-                            editQueueDao.setStatus(entry.pageId, "CONFLICTED")
-                        } else {
-                            parkAsConflictWrites(entry)
-                        }
-                    }
+                    // writer. The user resolves it via the banner, which
+                    // offers the row's text: edits made on top of a queued
+                    // replacement are in the row, not in the draft it
+                    // replaced the page with.
+                    val recorded = underRun(generation) { parkAsConflictWrites(entry.pageId) }
                     if (recorded) FlushRowOutcome.Settled else FlushRowOutcome.Abandoned
                 }
 
@@ -291,7 +304,7 @@ class EditFlushWorker
                 }
 
                 ApiResult.Unauthorised -> {
-                    underRun(generation) { editQueueDao.setStatus(entry.pageId, "PENDING") }
+                    underRun(generation) { editQueueDao.releaseClaim(entry.pageId) }
                     FlushRowOutcome.SessionGone
                 }
 
@@ -314,7 +327,7 @@ class EditFlushWorker
         ): FlushRowOutcome =
             when (flushFailureAction(httpStatusOf(result), attemptsSoFar)) {
                 FlushFailureAction.Terminal -> {
-                    if (underRun(generation) { parkAsConflictWrites(entry) }) {
+                    if (underRun(generation) { parkAsConflictWrites(entry.pageId) }) {
                         Timber.w("Giving up on the queued edit for page %d; kept it as a draft", entry.pageId)
                         FlushRowOutcome.Settled
                     } else {
@@ -323,7 +336,7 @@ class EditFlushWorker
                 }
 
                 FlushFailureAction.RetryLater -> {
-                    if (underRun(generation) { editQueueDao.setStatus(entry.pageId, "PENDING") }) {
+                    if (underRun(generation) { editQueueDao.releaseClaim(entry.pageId) }) {
                         FlushRowOutcome.RetryLater
                     } else {
                         FlushRowOutcome.Abandoned
@@ -338,24 +351,29 @@ class EditFlushWorker
         ): Boolean = database.writeUnder(accountGeneration, generation, writes)
 
         /**
-         * Give up on [entry] without discarding what the user wrote: the text
+         * Give up on the row for [pageId] without discarding what the user wrote: the text
          * lands on the page row as a draft (which is what raises the
          * `ConflictBanner`) and the queue row is parked so `pendingEntries`
          * stops handing it back. "Conflicted" is a slightly generous label
          * for a 403 or a 404, but it is the one state the UI already knows
          * how to offer a way out of — copy, discard, or force-replace.
          * The caller holds the transaction, under the run's generation.
+         *
+         * Returns false, with nothing written, when there is nothing of this
+         * run's left to park: a save made while the attempt was out settled
+         * the row, or already set it aside as a conflict.
          */
-        private suspend fun parkAsConflictWrites(entry: EditQueueEntity) {
+        private suspend fun parkAsConflictWrites(pageId: Long): Boolean {
             // Issue #18: park the body the row holds *now*, not the one this
             // run snapshotted. A save that landed while the PUT was in flight
             // replaced it with a newer body containing the user's latest
             // work, and `CONFLICTED` rows are read by nothing — parking the
             // snapshot would strand that work where neither the editor nor
             // the banner can reach it.
-            val latest = editQueueDao.forPage(entry.pageId)?.newBodyMd ?: entry.newBodyMd
-            pageDao.updateDraft(entry.pageId, latest)
-            editQueueDao.setStatus(entry.pageId, "CONFLICTED")
+            val latest = editQueueDao.forPage(pageId)?.takeIf { it.status != "CONFLICTED" } ?: return false
+            pageDao.updateDraft(pageId, latest.newBodyMd)
+            editQueueDao.setStatus(pageId, "CONFLICTED")
+            return true
         }
     }
 

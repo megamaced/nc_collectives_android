@@ -18,7 +18,9 @@ sealed interface SaveOutcome {
     /**
      * Server's body changed since the etag we held. Server version is kept
      * authoritative; the user's pending body is stored as a draft on the
-     * page and surfaced through `ConflictBanner` on next open.
+     * page and surfaced through `ConflictBanner` on next open. Only ever
+     * returned with that text stored: when an earlier draft is in the way,
+     * the save is an [Error] with `AppFailure.DraftWaiting`.
      */
     data object Conflict : SaveOutcome
 

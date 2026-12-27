@@ -587,7 +587,7 @@ class PageRepositoryImpl
                 // since sent and overtaken, or set aside as a conflict — and
                 // the server no longer has it. The cache's version must not
                 // stand in: that would overwrite whatever overtook the text.
-                return keepAsConflict(entity, newBody, generation, fetchToResolve(entity))
+                return keepAsConflict(entity, newBody, generation, fetchToResolve(entity), basedOn, existing)
             }
             val precondition = savePrecondition(existing, writtenFrom)
             // Issue #34: the text this edit started from, when that is the
@@ -606,32 +606,31 @@ class PageRepositoryImpl
                     // report: an unknown version. See `PageEntity.bodyTimestamp`.
                     writeUnder(generation) {
                         pageDao.updateBody(pageId, newBody, result.data, null, System.currentTimeMillis())
-                        pageDao.updateDraft(pageId, null)
-                        editQueueDao.deleteForPage(pageId)
+                        settleDraft(pageId, newBody, basedOn, existing)
                     }
                     SaveOutcome.Saved
                 }
 
                 is ApiResult.NetworkError -> {
-                    // If a prior save lost an etag race and is still
-                    // CONFLICTED, refuse to queue a fresh edit on top — the
-                    // `@Upsert` would clobber the conflict marker (B-19) and
-                    // the user would silently lose the original draft. The
-                    // existing draft is on the page row; the user resolves
-                    // it via the `ConflictBanner` before queueing more.
-                    if (existing?.status == "CONFLICTED") {
-                        SaveOutcome.Conflict
-                    } else {
-                        // Issue #18: `newBody` already contains whatever was
-                        // queued before, because the editor and the append
-                        // path both read the queued body back. What must not
-                        // be lost in the replacement is the metadata saying
-                        // what the edit chain is written against — see
-                        // `coalesceQueuedEdit`.
-                        val queued = writeUnder(generation) {
+                    // The page has one queue row, and the `@Upsert` replaces
+                    // it: over a conflict draft's it would clobber the
+                    // conflict marker (B-19), after which a flush would drop
+                    // the draft, and over one queued while the request was
+                    // out it would drop that edit. The text goes where a
+                    // conflict's does, or is refused.
+                    var noRoom = false
+                    val recorded = writeUnder(generation) {
+                        noRoom = isDraftWaiting(pageId) || isOtherWorkWaiting(pageId, newBody, basedOn, existing)
+                        if (!noRoom) {
+                            // Issue #18: `newBody` already contains whatever was
+                            // queued before, because the editor and the append
+                            // path both read the queued body back. What must not
+                            // be lost in the replacement is the metadata saying
+                            // what the edit chain is written against — see
+                            // `coalesceQueuedEdit`.
                             editQueueDao.upsert(
                                 coalesceQueuedEdit(
-                                    existing = existing,
+                                    existing = editQueueDao.forPage(pageId) ?: existing?.takeIf { it.status != "CONFLICTED" },
                                     pageId = pageId,
                                     serverEtag = writtenFrom,
                                     newBody = newBody,
@@ -639,11 +638,19 @@ class PageRepositoryImpl
                                 ),
                             )
                         }
-                        if (queued) {
+                    }
+                    when {
+                        !recorded -> {
+                            SaveOutcome.Error(Failure.App(AppFailure.AccountChanged))
+                        }
+
+                        noRoom -> {
+                            keepAsConflict(entity, newBody, generation, fresh = null, basedOn, existing)
+                        }
+
+                        else -> {
                             syncScheduler.flushEditsWhenOnline()
                             SaveOutcome.Queued
-                        } else {
-                            SaveOutcome.Error(Failure.App(AppFailure.AccountChanged))
                         }
                     }
                 }
@@ -673,15 +680,14 @@ class PageRepositoryImpl
                         if (retried is ApiResult.Success) {
                             val saved = writeUnder(generation) {
                                 pageDao.updateBody(pageId, newBody, retried.data, null, System.currentTimeMillis())
-                                pageDao.updateDraft(pageId, null)
-                                editQueueDao.deleteForPage(pageId)
+                                settleDraft(pageId, newBody, basedOn, existing)
                             }
                             return if (saved) SaveOutcome.Saved else SaveOutcome.Error(Failure.App(AppFailure.AccountChanged))
                         }
                         // Changed in between: record it as it is now.
                         if (retried == ApiResult.Conflict) fresh = fetchToResolve(entity)
                     }
-                    keepAsConflict(entity, newBody, generation, fresh)
+                    keepAsConflict(entity, newBody, generation, fresh, basedOn, existing)
                 }
 
                 ApiResult.Unauthorised -> {
@@ -696,6 +702,59 @@ class PageRepositoryImpl
                     SaveOutcome.Error(result.failure() ?: Failure.Unexpected(null))
                 }
             }
+        }
+
+        /**
+         * Whether the page holds a conflict draft nobody has resolved. A
+         * draft beside a queued row is `replaceWithDraft`'s, already on its
+         * way to the server, and isn't waiting for anyone. Read under the
+         * transaction that acts on it: another save can park a draft while a
+         * request is out.
+         */
+        private suspend fun isDraftWaiting(pageId: Long): Boolean =
+            when (val queued = editQueueDao.forPage(pageId)) {
+                null -> pageDao.getById(pageId)?.draftBodyMd != null
+                else -> queued.status == "CONFLICTED"
+            }
+
+        /**
+         * Whether the page holds work of the user's that [newBody] doesn't:
+         * a draft waiting on it, or an edit queued since this save read
+         * [readRow] — "Replace page", chosen while the request was out. Text
+         * that is the same, or that [newBody] carries on from, is in it. The
+         * page is the only place such work is kept, so it must stay.
+         */
+        private suspend fun isOtherWorkWaiting(
+            pageId: Long,
+            newBody: String,
+            basedOn: DraftBase?,
+            readRow: EditQueueEntity?,
+        ): Boolean {
+            val queued = editQueueDao.forPage(pageId)?.takeIf { it.status != "CONFLICTED" }
+            val waiting = when {
+                queued == null -> pageDao.getById(pageId)?.draftBodyMd ?: return false
+
+                // The queued edit this save was written on top of.
+                readRow != null && readRow.status != "CONFLICTED" && readRow.newBodyMd == queued.newBodyMd -> return false
+
+                else -> queued.newBodyMd
+            }
+            return waiting != newBody && basedOn?.carriesOnFrom(waiting) != true
+        }
+
+        /**
+         * [newBody] is on the server: clear the draft and queue row it
+         * settles. Other work stays, to be resolved or sent.
+         */
+        private suspend fun settleDraft(
+            pageId: Long,
+            newBody: String,
+            basedOn: DraftBase?,
+            readRow: EditQueueEntity?,
+        ) {
+            if (isOtherWorkWaiting(pageId, newBody, basedOn, readRow)) return
+            pageDao.updateDraft(pageId, null)
+            editQueueDao.deleteForPage(pageId)
         }
 
         /**
@@ -724,23 +783,26 @@ class PageRepositoryImpl
          * Keep [newBody] as a draft beside the server's version, [fresh]
          * when it could be read.
          *
-         * B-67: leave exactly the state `EditFlushWorker`'s conflict path
-         * leaves, not just the draft. Two things were missing. Without a
-         * `CONFLICTED` queue row the B-19 guard in [saveBodyBound] never arms
-         * for this path, so the next offline save on this page queues
-         * happily — with the stale `baseEtag` — and its flush overwrites the
-         * draft kept here. And leaving `bodyEtag` at the value the server has
-         * already rejected guarantees the next online save is another 412;
-         * refetching the body is also what lets the user see what they're
-         * conflicting with.
+         * The draft and a `CONFLICTED` queue row go together, as
+         * `EditFlushWorker` leaves them (B-67): the row takes any queued edit
+         * for the page out of the flush. The server's version replaces the
+         * cached one, whose ETag it has just rejected, and is what the user
+         * compares the draft with.
+         *
+         * Refused when other work is waiting ([isOtherWorkWaiting]): the page
+         * has room for one, and neither text may be lost for the other.
+         * The caller still holds [newBody].
          */
         private suspend fun keepAsConflict(
             entity: PageEntity,
             newBody: String,
             generation: Long,
             fresh: PageBody?,
+            basedOn: DraftBase?,
+            readRow: EditQueueEntity?,
         ): SaveOutcome {
             val pageId = entity.id
+            var refused = false
             val recorded = writeUnder(generation) {
                 if (fresh != null) {
                     pageDao.updateBody(
@@ -751,6 +813,8 @@ class PageRepositoryImpl
                         System.currentTimeMillis(),
                     )
                 }
+                refused = isOtherWorkWaiting(pageId, newBody, basedOn, readRow)
+                if (refused) return@writeUnder
                 pageDao.updateDraft(pageId, newBody)
                 editQueueDao.upsert(
                     EditQueueEntity(
@@ -766,7 +830,11 @@ class PageRepositoryImpl
                     ),
                 )
             }
-            return if (recorded) SaveOutcome.Conflict else SaveOutcome.Error(Failure.App(AppFailure.AccountChanged))
+            return when {
+                !recorded -> SaveOutcome.Error(Failure.App(AppFailure.AccountChanged))
+                refused -> SaveOutcome.Error(Failure.App(AppFailure.DraftWaiting))
+                else -> SaveOutcome.Conflict
+            }
         }
 
         override suspend fun replaceWithDraft(
@@ -1316,6 +1384,23 @@ class PageRepositoryImpl
         ): SaveOutcome = accountGeneration.bound { generation -> retargetAttachmentRefBound(pageId, oldName, newName, generation) }
 
         private suspend fun retargetAttachmentRefBound(
+            pageId: Long,
+            oldName: String,
+            newName: String,
+            generation: Long,
+        ): SaveOutcome {
+            val outcome = retargetInCachedBody(pageId, oldName, newName, generation)
+            // The page had changed on the server, and a draft waiting on it
+            // left no room to keep this as another. The cache holds the
+            // changed page now, so the reference is repointed in that.
+            return if (outcome == SaveOutcome.Error(Failure.App(AppFailure.DraftWaiting))) {
+                retargetInCachedBody(pageId, oldName, newName, generation)
+            } else {
+                outcome
+            }
+        }
+
+        private suspend fun retargetInCachedBody(
             pageId: Long,
             oldName: String,
             newName: String,

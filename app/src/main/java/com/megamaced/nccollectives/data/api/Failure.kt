@@ -123,6 +123,9 @@ enum class AppFailure(
 
     /** The account was switched before the work finished; see `AccountChangedException`. */
     AccountChanged(R.string.error_account_changed),
+
+    /** The text would have to be kept as a draft, and the page already holds a different one. */
+    DraftWaiting(R.string.error_draft_waiting),
     AttachmentNotFound(R.string.error_attachment_not_found),
     AttachmentBeingDeleted(R.string.error_attachment_being_deleted),
     UploadSourceGone(R.string.error_upload_source_gone),

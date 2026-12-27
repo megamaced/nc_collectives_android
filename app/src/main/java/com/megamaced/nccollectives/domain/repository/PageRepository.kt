@@ -150,6 +150,11 @@ interface PageRepository {
      * is enqueued for `EditFlushWorker` to retry; on 412 the user's body is
      * stored as a draft on the page row and `Conflict` is returned.
      *
+     * A draft already waiting on the page is never dropped or replaced,
+     * unless [newBody] carries on from it ([DraftBase.carriesOnFrom]) or
+     * is the same text. A save that would need its place fails with
+     * `AppFailure.DraftWaiting`, and [newBody] is stored nowhere.
+     *
      * [basedOn] is what [newBody] was written from, when the caller knows:
      * an editor's text can outlive a restart, or a queued edit it was filled
      * with, while the cache moves on (issue #57). See [DraftBase]. Null means
